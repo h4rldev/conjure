@@ -57,6 +57,7 @@
           pkg-config
           openssl
           cmake
+          clang
 
           # cargo-llvm-cov
 

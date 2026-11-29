@@ -17,7 +17,7 @@ use super::{
   diag::{ReadDir, WritePath},
   proj_parse::{Flags, Language, Project},
   toolchain,
-  ui::{StepStatus, Ui, mark},
+  ui::{StepStatus, Ui, tick},
 };
 use indicatif::ParallelProgressIterator;
 use miette::{IntoDiagnostic, Result};
@@ -97,15 +97,67 @@ pub fn collect_sources(
 /// Absolute roots of the project's declared test sources. A project's own build
 /// skips these so its tests are not compiled into the artifact it produces.
 pub fn test_source_roots(project: &Project, root: &Path) -> Vec<PathBuf> {
-  project
-    .tests
-    .as_ref()
-    .into_iter()
-    .flatten()
+  let Some(tests) = &project.tests else {
+    return Vec::new();
+  };
+
+  let mut roots: Vec<PathBuf> = tests
+    .iter()
     .filter_map(|(_, test)| test.src.as_ref())
     .flat_map(Flags::list)
     .map(|src| root.join(src))
-    .collect()
+    .collect();
+  // The shared settings name whole trees, and everything under them is
+  // test-only: sources are tests, util sources are compiled into each test.
+  for list in [tests.src.as_ref(), tests.util.as_ref()]
+    .into_iter()
+    .flatten()
+  {
+    roots.extend(list.list().into_iter().map(|p| root.join(p)));
+  }
+  roots
+}
+
+/// Name a test after every source under `tests_src`, one per file stem.
+///
+/// Runs at load so the parent build can tell test sources from library
+/// sources. Explicit entries win, and sources under `tests_util` are shared
+/// helpers rather than tests.
+pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
+  let exts = match project.language {
+    Language::C => C_SRCS,
+    Language::Cpp => CPP_SRCS,
+  };
+  let Some(tests) = project.tests.as_mut() else {
+    return Ok(());
+  };
+  let Some(src) = tests.src.as_ref() else {
+    return Ok(());
+  };
+  let roots = src.list();
+  let util: Vec<PathBuf> = tests
+    .util
+    .as_ref()
+    .map(Flags::list)
+    .unwrap_or_default()
+    .iter()
+    .map(|util| dir.join(util))
+    .collect();
+
+  for path in collect_sources(dir, &roots, exts)? {
+    if util.iter().any(|root| path.starts_with(root)) {
+      continue;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+      continue;
+    };
+    let rel = path.strip_prefix(dir).unwrap_or(&path);
+    let entry = tests.named.entry(stem.to_string()).or_default();
+    if entry.src.is_none() {
+      entry.src = Some(Flags::Replace(vec![rel.to_string_lossy().into()]));
+    }
+  }
+  Ok(())
 }
 
 /// Build the compile invocation for every source in `project`.
@@ -160,13 +212,20 @@ pub fn compile_entries(
     .join("build")
     .join("obj")
     .join(profile_name);
+
+  // A host build and a cross build of the same source must not reuse each
+  // other's objects.
+  if let Some(target) = compile.target.as_deref() {
+    obj_dir.push(target);
+  }
+
   if let Some(namespace) = obj_namespace {
     obj_dir.push(namespace);
   }
 
   fs::create_dir_all(&obj_dir).into_diagnostic()?;
 
-  let tc = toolchain::resolve(compile, &project.language);
+  let tc = toolchain::resolve(compile, &project.language)?;
   // Objects feeding a shared library must be position-independent.
   let shared_objs = project.is_library() && !project.want_static();
 
@@ -238,6 +297,9 @@ pub fn compile(
     "sources",
   );
 
+  // File spinners are grandchildren of whatever this compile belongs to, so
+  // they go under the aggregate bar rather than beside it.
+  let files = ui.below(&pb);
   let pb2 = pb.clone();
   let pool = rayon::ThreadPoolBuilder::new()
     .num_threads(threads)
@@ -250,15 +312,17 @@ pub fn compile(
       .progress_with(pb2)
       .map(|e| {
         let name = e.file.rsplit('/').next().unwrap_or(&e.file).to_string();
-        let file_pb = ui.spinner(format!("Compiling {name}"));
+        let file_pb = files.spinner(format!("Compiling {name}"));
         let result = ui.exec_env(dir, &e.arguments, env);
+        tick(&pb, ui.style());
         if result.is_ok() {
-          file_pb.finish_and_clear();
+          files.done(&file_pb, &format!("Compiling {name}"));
         } else {
-          file_pb.finish_with_message(mark(
-            Some(&StepStatus::Failure),
+          files.finish(
+            &file_pb,
+            &StepStatus::Failure,
             &format!("Failed to compile {name}"),
-          ));
+          );
         }
         result
       })
@@ -310,10 +374,12 @@ pub fn compile_commands(
     // Test sources are excluded from the project's own entries, so add one
     // entry per test target using the same synthesis `conjure test` builds.
     if let Some(tests) = &effective.tests {
+      let util = tests.util.as_ref();
       let mut tests: Vec<_> = tests.iter().collect();
       tests.sort_by(|a, b| a.0.cmp(b.0));
       for (test_name, test) in tests {
-        let test_proj = build::test_project(&proj, test_name, test, profile)?;
+        let test_proj =
+          build::test_project(&proj, test_name, test, profile, util)?;
         let test_resolved = profile.and_then(|n| test_proj.profile(n));
         let test_out = test_resolved.map_or("default", |(n, _)| n);
         let test_eff = test_proj.with_profile(test_resolved.map(|(_, p)| p));

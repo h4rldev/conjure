@@ -48,6 +48,11 @@ pub trait Driver {
   fn compile_tail(&self, src: &str, obj: &str) -> Vec<String>;
   fn pic_flag(&self) -> Option<String>;
   fn arch_flags(&self) -> Vec<String>;
+  /// Flags that select `target` in this driver's dialect, validating that the
+  /// driver and `tool` can build for it at all.
+  fn target_flags(&self, target: &str, tool: &str) -> Result<Vec<String>>;
+  /// Flags that point this driver at `sysroot`.
+  fn sysroot_flags(&self, sysroot: &str) -> Result<Vec<String>>;
 
   // Linkage
   fn static_flag(&self) -> Option<String>;
@@ -253,6 +258,33 @@ impl Driver for Gnu {
       Arch::X86_64 => vec!["-m64".into()],
       Arch::Native | Arch::Arm64 => vec![],
     }
+  }
+
+  fn target_flags(&self, target: &str, tool: &str) -> Result<Vec<String>> {
+    miette::ensure!(
+      arch_matches(self.arch, target),
+      help = "`arch` is bitness (-m32/-m64) and cannot stand in for `target`",
+      "`arch {:?}` contradicts `target \"{target}\"`",
+      self.arch
+    );
+
+    // A prefixed GCC already knows its target: the triple only has to agree
+    // with the binary's name.
+    if !tool.contains("clang") {
+      let arch = target.split('-').next().unwrap_or(target);
+      miette::ensure!(
+        tool.starts_with(arch),
+        help = "Use a prefixed compiler (`cc \"{arch}-linux-gnu-gcc\"`) or clang (`cc clang`)",
+        "`{tool}` does not build for `target \"{target}\"`"
+      );
+      return Ok(Vec::new());
+    }
+
+    Ok(vec![format!("--target={target}")])
+  }
+
+  fn sysroot_flags(&self, sysroot: &str) -> Result<Vec<String>> {
+    Ok(vec![format!("--sysroot={sysroot}")])
   }
 
   fn static_flag(&self) -> Option<String> {
@@ -665,7 +697,24 @@ impl Driver for Microsoft {
   }
 
   fn arch_flags(&self) -> Vec<String> {
-    vec![] // vcvarsall selects the target; cl/link take no -m
+    vec![]
+  }
+
+  fn target_flags(&self, target: &str, _tool: &str) -> Result<Vec<String>> {
+    miette::ensure!(
+      arch_matches(self.arch, target),
+      help =
+        "Set `arch` to the MSVC machine you need; MSVC builds Windows only",
+      "`target \"{target}\"` does not match the MSVC toolchain"
+    );
+    Ok(Vec::new())
+  }
+
+  fn sysroot_flags(&self, sysroot: &str) -> Result<Vec<String>> {
+    Err(miette::miette!(
+      help = "Drop `sysroot`; the Windows SDK locates itself through vcvars",
+      "`sysroot \"{sysroot}\"` has no MSVC equivalent"
+    ))
   }
 
   fn static_flag(&self) -> Option<String> {
@@ -961,6 +1010,19 @@ fn real_tool(argv: &[String]) -> &str {
   name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
+/// Whether `arch`, when set, agrees with the triple's machine component.
+/// `arch` stays a bitness/MSVC knob; this is the only place the two fields are
+/// compared.
+fn arch_matches(arch: Arch, target: &str) -> bool {
+  let first = target.split('-').next().unwrap_or(target);
+  match arch {
+    Arch::Native => true,
+    Arch::X86 => matches!(first, "i386" | "i486" | "i586" | "i686" | "x86"),
+    Arch::X86_64 => matches!(first, "x86_64" | "amd64"),
+    Arch::Arm64 => matches!(first, "aarch64" | "arm64"),
+  }
+}
+
 // Extending conjure to a new tool = one row here.
 fn driver_for(name: &str, arch: Arch) -> Box<dyn Driver> {
   match name {
@@ -989,10 +1051,12 @@ fn default_compiler(language: &Language) -> &'static str {
     }
   }
 }
-
-/// Resolve a [`Toolchain`] from `compile`'s `cc`/`arch`, defaulting the compiler
-/// by language when unset.
-pub fn resolve(compile: &Compile, language: &Language) -> Toolchain {
+/// The driver and argv for `compile` with no target flags and no validation.
+///
+/// Naming (archive spelling, artifact paths) needs the dialect only, and a
+/// filename never depends on the target, so that path must not fail on cross
+/// settings it does not use.
+pub fn resolve_naming(compile: &Compile, language: &Language) -> Toolchain {
   let arch = compile.arch.unwrap_or_default();
   let default = default_compiler(language);
   let cc = compile
@@ -1007,6 +1071,54 @@ pub fn resolve(compile: &Compile, language: &Language) -> Toolchain {
     cc,
     driver: driver_for(&name, arch),
   }
+}
+
+/// Resolve a [`Toolchain`] from `compile`'s `cc`/`arch`, defaulting the
+/// compiler by language when unset.
+///
+/// The target flags go into `cc` itself, so every invocation built from it
+/// (compile, link, probes, `compile_commands.json`) carries them.
+pub fn resolve(compile: &Compile, language: &Language) -> Result<Toolchain> {
+  let mut tc = resolve_naming(compile, language);
+  let tool = real_tool(&tc.cc).to_string();
+
+  if let Some(target) = &compile.target {
+    miette::ensure!(
+      compile.cc.as_deref().is_some_and(|s| !s.trim().is_empty()),
+      help = "Examples: `cc \"aarch64-linux-gnu-gcc\"`, `cc clang`, or `cc \"clang --target=aarch64-linux-gnu\"`",
+      "`target \"{target}\"` needs an explicit `cc`; conjure does not guess a cross compiler"
+    );
+
+    // A triple already in `cc` must agree with the manifest, or the build
+    // silently uses the other one.
+    for (i, tok) in tc.cc.iter().enumerate() {
+      let given = if let Some(v) = tok.strip_prefix("--target=") {
+        Some(v)
+      } else if let Some(v) = tok.strip_prefix("-target=") {
+        Some(v)
+      } else if tok == "-target" {
+        tc.cc.get(i + 1).map(String::as_str)
+      } else {
+        None
+      };
+      if let Some(given) = given {
+        miette::ensure!(
+          given == target,
+          "`cc` passes `--target {given}` but `compile.target` is `{target}`"
+        );
+      }
+    }
+
+    let flags = tc.driver.target_flags(target, &tool)?;
+    tc.cc.extend(flags);
+  }
+
+  if let Some(sysroot) = &compile.sysroot {
+    let flags = tc.driver.sysroot_flags(sysroot)?;
+    tc.cc.extend(flags);
+  }
+
+  Ok(tc)
 }
 
 #[cfg(test)]
@@ -1373,13 +1485,13 @@ gcc version 15.3.0\n\
       cc: Some("clang-cl".into()),
       ..Default::default()
     };
-    assert_eq!(resolve(&c, &Language::C).obj_ext(), "obj");
+    assert_eq!(resolve(&c, &Language::C).unwrap().obj_ext(), "obj");
 
     let c = Compile {
       cc: Some("ccache gcc".into()),
       ..Default::default()
     };
-    let tc = resolve(&c, &Language::C);
+    let tc = resolve(&c, &Language::C).unwrap();
     assert_eq!(tc.cc, vec!["ccache", "gcc"]);
     assert_eq!(tc.obj_ext(), "o");
   }

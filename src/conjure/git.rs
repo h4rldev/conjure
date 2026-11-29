@@ -15,7 +15,7 @@
 
 /***********************************************************************/
 
-use super::ui::Ui;
+use super::ui::{StepStatus, Style, Ui};
 use indicatif::ProgressBar;
 use miette::{IntoDiagnostic, Result};
 use std::{
@@ -49,7 +49,10 @@ fn creds<'a>() -> git2::RemoteCallbacks<'a> {
 
 /// Fetch options carrying [`creds`] and, when a `pb` is given, a transfer
 /// callback that drives it with the received/total object counts.
-fn fetch_options<'a>(pb: Option<&'a ProgressBar>) -> git2::FetchOptions<'a> {
+fn fetch_options<'a>(
+  pb: Option<&'a ProgressBar>,
+  style: Style,
+) -> git2::FetchOptions<'a> {
   let mut cbs = creds();
   if let Some(pb) = pb {
     cbs.transfer_progress(move |stats| {
@@ -61,6 +64,7 @@ fn fetch_options<'a>(pb: Option<&'a ProgressBar>) -> git2::FetchOptions<'a> {
       }
 
       pb.set_position(received as u64);
+      super::ui::tick(pb, style);
       true
     });
   }
@@ -91,21 +95,34 @@ fn fetch(ui: Option<&Ui>, url: &str, dir: &Path) -> Result<()> {
       "objects",
     )
   });
-  let mut fo = fetch_options(pb.as_ref());
+  let style = ui.map_or(
+    Style {
+      color: false,
+      plain: true,
+    },
+    Ui::style,
+  );
+  let mut fo = fetch_options(pb.as_ref(), style);
   let result = remote.fetch(
     &["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
     Some(&mut fo),
     None,
   );
 
-  if let Some(pb) = &pb {
-    match &result {
-      Ok(_) => pb.finish_with_message(format!("✓ Fetched {}", dir.display())),
-      Err(_) => {
-        pb.finish_with_message(format!("✗ Failed to fetch {}", dir.display()))
-      }
-    }
+  if let (Some(ui), Some(pb)) = (ui, &pb) {
+    let status = if result.is_ok() {
+      StepStatus::Success
+    } else {
+      StepStatus::Failure
+    };
+    let what = if result.is_ok() {
+      "Fetched"
+    } else {
+      "Failed to fetch"
+    };
+    ui.finish(pb, &status, &format!("{what} {}", dir.display()));
   }
+
   result.into_diagnostic()?;
   Ok(())
 }
@@ -139,6 +156,7 @@ pub fn ensure_cloned_at(
   url: &str,
   name: &str,
   pb: Option<&ProgressBar>,
+  style: Style,
 ) -> Result<PathBuf> {
   let dir = base.join(name);
   if dir.is_dir() {
@@ -147,7 +165,7 @@ pub fn ensure_cloned_at(
   fs::create_dir_all(base).into_diagnostic()?;
 
   let mut builder = git2::build::RepoBuilder::new();
-  builder.fetch_options(fetch_options(pb));
+  builder.fetch_options(fetch_options(pb, style));
   builder.clone(url, &dir).into_diagnostic()?;
   Ok(dir)
 }
@@ -159,7 +177,19 @@ pub fn ensure_cloned(
   name: &str,
 ) -> Result<PathBuf> {
   let pb = ui.map(|u| u.bar(0, format!("Cloning {name}"), "objects"));
-  ensure_cloned_at(&cache_dir(), url, name, pb.as_ref())
+  let style = ui.map_or(
+    Style {
+      color: false,
+      plain: true,
+    },
+    Ui::style,
+  );
+  let dir = ensure_cloned_at(&cache_dir(), url, name, pb.as_ref(), style)?;
+  if let (Some(ui), Some(pb)) = (ui, &pb) {
+    ui.finish(pb, &StepStatus::Success, &format!("Cloned {name}"));
+  }
+
+  Ok(dir)
 }
 
 /// Ensure a clone exists and then refetch it, so an existing cache is advanced.

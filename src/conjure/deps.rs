@@ -19,15 +19,15 @@
 /***********************************************************************/
 
 use super::{
-  build::{self, BuildCtx},
+  build::BuildCtx,
   dep_cache::DepCache,
   diag::ReadPath,
   fingerprint, git, link, lock,
   proj_parse::{
-    BuildSystem, Dependency, Flags, Linkage, Project, ProjectType, Remote,
-    Transport,
+    BuildSystem, Compile, Dependency, Flags, Linkage, Project, ProjectType,
+    Remote, Transport,
   },
-  ui::{StepStatus, Ui},
+  ui::{StepStatus, Style, Ui, elapsed},
 };
 use indicatif::ProgressBar;
 use miette::{IntoDiagnostic, Result};
@@ -36,18 +36,29 @@ use std::{
   fs,
   path::{Path, PathBuf},
   process::Command,
+  time::Instant,
 };
+
+mod build;
+mod stage;
+
+use self::build::{build_dep, dep_build_system, target_env};
+use self::stage::{
+  dep_build_dir, is_ignored_dir, stage_local_dep, stages_local,
+};
+
+pub use stage::is_generated;
 
 /***********************************************************************/
 
 /// The dep clone/cache home under a project root.
-fn cache_home(root: &Path) -> PathBuf {
+pub(super) fn cache_home(root: &Path) -> PathBuf {
   root.join(".conjure").join("deps")
 }
 
 /// The clone dir for a scope. `.` (the invocation root project) maps to the
 /// cache dir itself - never append a literal `/.`.
-fn scope_dir(base: &Path, scope: &str) -> PathBuf {
+pub(super) fn scope_dir(base: &Path, scope: &str) -> PathBuf {
   if scope == "." {
     base.to_path_buf()
   } else {
@@ -64,6 +75,18 @@ fn scope_of(root: &Path, dir: &Path) -> String {
     .filter(|p| !p.as_os_str().is_empty())
     .map(|p| p.to_string_lossy().into_owned())
     .unwrap_or(".".to_string())
+}
+
+/// Scope for anything target-specific: a cross build must not reuse a host
+/// dependency checkout, its build tree, or its cached artifact.
+fn target_scope(scope: &str, project: &Project) -> String {
+  match project.compile.as_ref().and_then(|c| c.target.as_deref()) {
+    // The root scope is `.`; appending it would put a literal `./` in
+    // `.conjure/deps` and in every cache key.
+    Some(target) if scope == "." => target.to_string(),
+    Some(target) => format!("{scope}/{target}"),
+    None => scope.to_string(),
+  }
 }
 
 /// A dependency's source dir: local deps are relative to the project dir,
@@ -116,13 +139,6 @@ fn is_static(name: &str) -> bool {
   // GNU `ar` archives are `.a` everywhere, including MinGW on Windows; MSVC
   // additionally uses `.lib`. External build systems may emit either.
   name.ends_with(".a") || (cfg!(target_env = "msvc") && name.ends_with(".lib"))
-}
-
-fn is_ignored_dir(dir: &Path) -> bool {
-  dir
-    .file_name()
-    .and_then(|n| n.to_str())
-    .is_some_and(|n| matches!(n, ".git" | ".hg" | ".svn" | ".conjure"))
 }
 
 /// Record shared/static libraries under `dir`, stopping once the requested
@@ -207,171 +223,6 @@ fn split_cflags_and_libs(output: &str) -> (Vec<String>, Vec<String>) {
   (cflags, libs)
 }
 
-/// How to build a dep: an explicit `build:` wins; otherwise a dep-root
-/// `conjure.kdl` means build it with conjure, else the make default.
-fn dep_build_system(dep: &Dependency, dep_dir: &Path) -> BuildSystem {
-  match &dep.build {
-    Some(b) => b.clone(),
-    None if dep_dir.join("conjure.kdl").is_file() => BuildSystem::Conjure(None),
-    None => BuildSystem::Make(None),
-  }
-}
-
-/// Run an external build system for a dep, then return its produced library.
-fn build_dep(
-  ui: &Ui,
-  dir: &Path,
-  system: &BuildSystem,
-  threads: usize,
-  want_static: bool,
-) -> Result<PathBuf> {
-  let mut header: String = format!(
-    "Building {} [{system}] using {threads} threads",
-    dir.display()
-  );
-
-  let jobs = format!("-j{threads}");
-  let mut commands: Vec<(PathBuf, Vec<String>)> = vec![];
-
-  match system {
-    BuildSystem::Make(t) => {
-      let mut args = vec!["make".into(), jobs];
-      if let Some(target) = t.as_deref() {
-        args.push(target.into());
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-      }
-      commands.push((dir.to_path_buf(), args));
-    }
-
-    BuildSystem::CMake(t) => {
-      commands.push((
-        dir.to_path_buf(),
-        vec![
-          "cmake".into(),
-          "-S".into(),
-          ".".into(),
-          "-B".into(),
-          "build".into(),
-        ],
-      ));
-
-      let mut args = vec![
-        "cmake".into(),
-        "--build".into(),
-        ".".into(),
-        "--parallel".into(),
-        threads.to_string(),
-      ];
-      if let Some(target) = t.as_deref() {
-        args.push("--target".into());
-        args.push(target.into());
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-      }
-
-      commands.push((dir.join("build"), args));
-    }
-
-    BuildSystem::Autotools(t) => {
-      commands.push((dir.to_path_buf(), vec!["./configure".into()]));
-      let mut args = vec!["make".into(), jobs];
-      if let Some(target) = t.as_deref() {
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-        args.push(target.into());
-      }
-
-      commands.push((dir.to_path_buf(), args));
-    }
-
-    BuildSystem::Meson(t) => {
-      commands.push((
-        dir.to_path_buf(),
-        vec!["meson".into(), "setup".into(), "build".into(), ".".into()],
-      ));
-      let mut args = vec![
-        "meson".into(),
-        "compile".into(),
-        "-j".into(),
-        threads.to_string(),
-      ];
-
-      if let Some(target) = t.as_deref() {
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-        args.push(target.into());
-      }
-
-      commands.push((dir.join("build"), args));
-    }
-
-    BuildSystem::Ninja(t) => {
-      let mut args = vec!["ninja".into(), jobs];
-      if let Some(target) = t.as_deref() {
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-        args.push(target.into());
-      }
-
-      commands.push((dir.to_path_buf(), args));
-    }
-
-    BuildSystem::Xmake(t) => {
-      let mut args = vec!["xmake".into(), jobs];
-      if let Some(target) = t.as_deref() {
-        header = format!(
-          "Building {target} [{system}] [{}] using {threads} threads",
-          dir.display()
-        );
-        args.push(target.into());
-      }
-
-      commands.push((dir.to_path_buf(), args));
-    }
-
-    BuildSystem::Just(t) => {
-      let args = vec!["just".into(), t.into()];
-      header = format!("Building {t} [{system}] [{}]", dir.display());
-      commands.push((dir.to_path_buf(), args));
-    }
-
-    BuildSystem::Custom(cmd) => {
-      header = format!("Building {} [{system}]", dir.display());
-      commands.push((
-        dir.to_path_buf(),
-        vec!["sh".into(), "-c".into(), cmd.into()],
-      ))
-    }
-
-    BuildSystem::Conjure(_) => {
-      return Err(miette::miette!(
-        help = "This is a bug: conjure deps are dispatched before `build_dep`",
-        "Conjure dependency reached the external build path in `{}`",
-        dir.display()
-      ));
-    }
-  }
-
-  let refs: Vec<(&Path, &[String])> = commands
-    .iter()
-    .map(|(d, a)| (d.as_path(), a.as_slice()))
-    .collect();
-
-  ui.run_dep(header, &refs)?;
-  find_lib(dir, want_static)
-}
-
 /// How a remote dep is pinned for this build.
 enum Pin {
   /// Already locked: check out this commit.
@@ -403,12 +254,13 @@ fn resolve_remote(
   dep_dir: &Path,
   url: &str,
   bar: Option<&ProgressBar>,
+  style: Style,
 ) -> Result<Resolved> {
   let parent = dep_dir.parent().ok_or_else(|| {
     miette::miette!("Dependency path has no parent: {}", dep_dir.display())
   })?;
 
-  git::ensure_cloned_at(parent, url, name, bar)?;
+  git::ensure_cloned_at(parent, url, name, bar, style)?;
   if let Some(r) = &dep.r#ref {
     git::checkout(dep_dir, r)?;
   }
@@ -442,12 +294,14 @@ fn fetch_remotes(
     .num_threads(threads)
     .build()
     .into_diagnostic()?;
+  let started = Instant::now();
 
   let result: Result<Vec<Option<Resolved>>> = pool.install(|| {
     fetches
       .par_iter()
       .zip(bars.par_iter())
       .map(|(f, bar)| -> Result<Option<Resolved>> {
+        let fetch_started = Instant::now();
         let resolved = match &f.pin {
           Pin::Commit(commit) => {
             let parent = f.dep_dir.parent().ok_or_else(|| {
@@ -456,7 +310,13 @@ fn fetch_remotes(
                 f.dep_dir.display()
               )
             })?;
-            git::ensure_cloned_at(parent, &f.url, f.name, Some(bar))?;
+            git::ensure_cloned_at(
+              parent,
+              &f.url,
+              f.name,
+              Some(bar),
+              ui.style(),
+            )?;
             git::checkout(&f.dep_dir, commit)?;
             None
           }
@@ -466,11 +326,19 @@ fn fetch_remotes(
             &f.dep_dir,
             &f.url,
             Some(bar),
+            ui.style(),
           )?),
         };
 
         bar.finish_and_clear();
-        ui.println(Some(&StepStatus::Success), format!("Fetched {}", f.name))?;
+        ui.println(
+          Some(&StepStatus::Success),
+          format!(
+            "Fetched {} ({})",
+            f.name,
+            elapsed(ui.style(), fetch_started.elapsed())
+          ),
+        )?;
         Ok(resolved)
       })
       .collect()
@@ -483,7 +351,11 @@ fn fetch_remotes(
       }
       let _ = ui.println(
         Some(&StepStatus::Failure),
-        format!("Failed to fetch {}", f.name),
+        format!(
+          "Failed to fetch {} ({})",
+          f.name,
+          elapsed(ui.style(), started.elapsed())
+        ),
       );
     }
   }
@@ -603,15 +475,31 @@ fn build_conjure_dep<'a>(
   name: &str,
   dep: &Dependency,
 ) -> Result<PathBuf> {
-  let dep_dir =
-    dep_dir(name, dep, ctx.dir, ctx.root, &scope_of(ctx.root, ctx.dir));
+  let dep_dir = dep_dir(
+    name,
+    dep,
+    ctx.dir,
+    ctx.root,
+    &target_scope(&scope_of(ctx.root, ctx.dir), ctx.parent),
+  );
   let kdl = dep_dir.join("conjure.kdl");
 
-  let child = if kdl.is_file() {
+  let mut child = if kdl.is_file() {
     Project::from_file(&kdl)?
   } else {
     manifestless_project(ctx.parent, dep, name, ctx.dir)?
   };
+
+  // A dep of a cross build is built for the same target unless it pins its
+  // own; a profile's `target` still wins over this base value.
+  if let Some(parent) = ctx.parent.compile.as_ref()
+    && let Some(target) = parent.target.clone()
+    && let Some(compile) = child.compile.as_mut()
+    && compile.target.is_none()
+  {
+    compile.target = Some(target);
+    compile.sysroot = parent.sysroot.clone();
+  }
 
   let child_profile = ctx.profile.and_then(|name| child.profile(name));
   let effective = child.with_profile(child_profile.map(|(_, p)| p));
@@ -644,7 +532,7 @@ fn build_conjure_dep<'a>(
     obj_namespace: None,
   };
 
-  build::build_ctx(&child_ctx, ui)?;
+  super::build::build_ctx(&child_ctx, ui)?;
   let out_profile = child_profile.map_or("default", |(n, _)| n);
   let scoped = link::output_scoped(&effective, &dep_dir, ctx.root);
   Ok(link::link_library_path(
@@ -678,7 +566,7 @@ pub fn dep_include_dirs(
   dir: &Path,
   root: &Path,
 ) -> Vec<PathBuf> {
-  let scope = scope_of(root, dir);
+  let scope = target_scope(&scope_of(root, dir), project);
   let mut dirs = vec![];
 
   let mut deps: Vec<(&String, &Dependency)> = project
@@ -688,7 +576,7 @@ pub fn dep_include_dirs(
     .unwrap_or_default();
   deps.sort_by(|a, b| a.0.cmp(b.0));
   for (name, dep) in deps {
-    let base = dep_dir(name, dep, dir, root, &scope);
+    let base = dep_build_dir(name, dep, dir, root, &scope, project);
 
     match &dep.include {
       Some(dirs_list) => dirs.extend(dirs_list.iter().map(|d| base.join(d))),
@@ -736,13 +624,15 @@ pub fn build_deps(
   });
 
   let want_static = proj.want_static();
-  let scope = scope_of(root, dir);
+  let scope = target_scope(&scope_of(root, dir), proj);
   let dep_base = cache_home(root);
   let key_tag = if want_static { "s" } else { "d" };
   let mut lock = lock::LockFile::load(dir.join("conjure.lock"))?;
   let mut cache = DepCache::load(root);
   let mut cache_dirty = false;
   let link_deps = !(proj.is_library() && want_static);
+  // Computed once: every external dep build gets the same target defaults.
+  let dep_env = target_env(compile, &proj.language)?;
 
   // Pass 0: schedule fetches for remote deps that are neither cached nor locked.
   let mut fetches: Vec<RemoteFetch> = Vec::new();
@@ -804,7 +694,7 @@ pub fn build_deps(
   for (name, dep) in deps {
     let work = match &dep.local {
       Some(p) => {
-        let dep_dir = dir.join(p);
+        let source = dir.join(p);
         let profile_name = profile.unwrap_or("default");
         let key = format!(
           "{}:{key_tag}",
@@ -817,6 +707,12 @@ pub fn build_deps(
             file_cache,
           )?
         );
+        let dep_dir = stage_local_dep(
+          &source,
+          &scope_dir(&dep_base, &scope).join(name),
+          stages_local(proj, dep, &source),
+          &key,
+        )?;
         match cache.hit(&scope, name, &key) {
           Some(lib) => {
             ui.println(
@@ -873,7 +769,7 @@ pub fn build_deps(
         if matches!(system, BuildSystem::Conjure(_)) {
           build_conjure_dep(ui, &dep_ctx, job.name, job.dep)?
         } else {
-          build_dep(ui, dep_dir, &system, threads, want_static)?
+          build_dep(ui, dep_dir, job.dep, threads, want_static, &dep_env)?
         }
       }
     };
@@ -901,7 +797,7 @@ pub fn resolve_pkg_config(
   dir: &Path,
   root: &Path,
 ) -> Result<(Vec<String>, Vec<String>)> {
-  let scope = scope_of(root, dir);
+  let scope = target_scope(&scope_of(root, dir), project);
   let want_libs = !(project.is_library() && project.want_static());
   let want_static = project.want_static();
   let mut cflags = vec![];
@@ -910,8 +806,15 @@ pub fn resolve_pkg_config(
   if let Some(pkgs) =
     project.compile.as_ref().and_then(|c| c.pkg_config.as_ref())
   {
-    let (cf, lb) =
-      run_pkg_config(dir, None, pkgs, want_libs, want_static, None)?;
+    let (cf, lb) = run_pkg_config(PkgConfigQuery {
+      dir,
+      build_dir: None,
+      pkgs,
+      want_libs,
+      want_static,
+      dep: None,
+      compile: project.compile.as_ref(),
+    })?;
     cflags.extend(cf);
     libs.extend(lb);
   }
@@ -929,15 +832,16 @@ pub fn resolve_pkg_config(
       continue;
     };
 
-    let dep_dir = dep_dir(name, dep, dir, root, &scope);
-    let (cf, lb) = run_pkg_config(
+    let dep_dir = dep_build_dir(name, dep, dir, root, &scope, project);
+    let (cf, lb) = run_pkg_config(PkgConfigQuery {
       dir,
-      Some(&dep_dir.join("build")),
+      build_dir: Some(&dep_dir.join("build")),
       pkgs,
       want_libs,
       want_static,
-      Some(name),
-    )?;
+      dep: Some(name),
+      compile: project.compile.as_ref(),
+    })?;
     cflags.extend(cf);
     libs.extend(lb);
   }
@@ -945,53 +849,75 @@ pub fn resolve_pkg_config(
   Ok((cflags, libs))
 }
 
-/// Run `pkg-config` for `pkgs`. A dep's build directory is prepended to
-/// `PKG_CONFIG_PATH` so generated `.pc` files are found; project-level packages
-/// use the ambient search path.
-fn run_pkg_config(
-  dir: &Path,
-  build_dir: Option<&Path>,
-  pkgs: &[String],
+/// One `pkg-config` invocation: which packages, where, and why.
+struct PkgConfigQuery<'a> {
+  dir: &'a Path,
+  /// A dep's build directory, prepended to `PKG_CONFIG_PATH` so its generated
+  /// `.pc` files are found. Project-level packages use the ambient path.
+  build_dir: Option<&'a Path>,
+  pkgs: &'a [String],
   want_libs: bool,
   want_static: bool,
-  dep: Option<&str>,
-) -> Result<(Vec<String>, Vec<String>)> {
-  let mut cmd = Command::new("pkg-config");
-  cmd.current_dir(dir).arg("--cflags");
+  /// The dependency the packages belong to; `None` for the project's own.
+  dep: Option<&'a str>,
+  compile: Option<&'a Compile>,
+}
 
-  if let Some(build_dir) = build_dir {
+/// Run `pkg-config` for `q.pkgs`. With a `sysroot`, results stay inside the
+/// target tree and host `.pc` files are excluded.
+fn run_pkg_config(q: PkgConfigQuery<'_>) -> Result<(Vec<String>, Vec<String>)> {
+  let mut cmd = Command::new("pkg-config");
+  cmd.current_dir(q.dir).arg("--cflags");
+
+  if let Some(build_dir) = q.build_dir {
     let pkg_path = std::env::var_os("PKG_CONFIG_PATH")
       .map(|p| format!("{}:{}", build_dir.display(), p.to_string_lossy()))
       .unwrap_or_else(|| build_dir.display().to_string());
     cmd.env("PKG_CONFIG_PATH", pkg_path);
   }
 
-  if want_libs {
+  if let Some(sysroot) = q.compile.and_then(|c| c.sysroot.as_deref()) {
+    cmd.env("PKG_CONFIG_SYSROOT_DIR", sysroot);
+    let dirs = [
+      Path::new(sysroot).join("usr/lib/pkgconfig"),
+      Path::new(sysroot).join("usr/share/pkgconfig"),
+    ];
+    if let Ok(libdir) = std::env::join_paths(dirs) {
+      cmd.env("PKG_CONFIG_LIBDIR", libdir);
+    }
+  }
+
+  if q.want_libs {
     // `--static` only affects `--libs`, so it is requested together.
     cmd.arg("--libs");
-    if want_static {
+    if q.want_static {
       cmd.arg("--static");
     }
   }
 
-  cmd.args(pkgs);
+  cmd.args(q.pkgs);
 
-  let what = dep
+  let what = q
+    .dep
     .map(|d| format!("dependency `{d}`"))
     .unwrap_or_else(|| "the project".to_string());
 
   let out = cmd.output().map_err(|source| {
     miette::miette!(
       help = "Install pkg-config, or remove the offending `pkg_config` field",
-      "Failed to run pkg-config for {what} ({pkgs:?}): {source}"
+      "Failed to run pkg-config for {what} ({:?}): {source}",
+      q.pkgs
     )
   })?;
 
   miette::ensure!(
     out.status.success(),
-    help =
-      "Make sure `{pkgs:?}` is installed and on the pkg-config search path",
-    "pkg-config failed for {what} ({pkgs:?}): {}",
+    help = format!(
+      "Make sure `{:?}` is installed and on the pkg-config search path",
+      q.pkgs
+    ),
+    "pkg-config failed for {what} ({:?}): {}",
+    q.pkgs,
     String::from_utf8_lossy(&out.stderr),
   );
 
@@ -1001,8 +927,9 @@ fn run_pkg_config(
 #[cfg(test)]
 mod tests {
   use super::{
-    cache_home, dep_build_system, find_lib, is_shared, is_static,
+    cache_home, dep_build_system, find_lib, is_generated, is_shared, is_static,
     manifestless_project, scope_dir, scope_of, split_cflags_and_libs,
+    target_scope,
   };
   use crate::conjure::proj_parse::{
     BuildSystem, Compile, Dependency, Flags, Language, Project, ProjectType,
@@ -1029,6 +956,23 @@ mod tests {
   }
 
   #[test]
+  fn target_scope_appends_the_triple() {
+    let mut project = Project::default();
+    assert_eq!(target_scope("libs/s", &project), "libs/s");
+
+    project.compile = Some(Compile {
+      target: Some("aarch64-linux-gnu".into()),
+      ..Default::default()
+    });
+    assert_eq!(target_scope("libs/s", &project), "libs/s/aarch64-linux-gnu");
+    assert_eq!(
+      target_scope(".", &project),
+      "aarch64-linux-gnu",
+      "the root scope must not keep a literal ./"
+    );
+  }
+
+  #[test]
   fn build_system_explicit_wins_over_manifest() {
     let dep = Dependency {
       local: Some(".".into()),
@@ -1039,6 +983,7 @@ mod tests {
       src: None,
       pkg_config: None,
       r#ref: None,
+      ..Default::default()
     };
 
     assert_eq!(
@@ -1058,6 +1003,7 @@ mod tests {
       src: None,
       pkg_config: None,
       r#ref: None,
+      ..Default::default()
     };
 
     assert_eq!(
@@ -1082,6 +1028,7 @@ mod tests {
       src: None,
       pkg_config: None,
       r#ref: None,
+      ..Default::default()
     };
 
     assert_eq!(dep_build_system(&dep, &dir), BuildSystem::Conjure(None));
@@ -1098,6 +1045,7 @@ mod tests {
       src: None,
       pkg_config: None,
       r#ref: None,
+      ..Default::default()
     }
   }
 
@@ -1195,6 +1143,7 @@ mod tests {
 
     let _ = std::fs::remove_dir_all(&dir);
   }
+
   #[test]
   fn manifestless_inherits_parent_and_overrides_src() {
     let parent = Project {
@@ -1233,5 +1182,16 @@ mod tests {
     let compile = bare.compile.as_ref().unwrap();
     assert_eq!(compile.src_roots(), vec!["src"]);
     assert!(compile.include.is_some()); // parent's include still carried
+  }
+
+  #[test]
+  fn generated_paths_are_not_fingerprinted() {
+    let root = Path::new("/p");
+    assert!(!is_generated(root, &root.join("src/a.c")));
+    assert!(!is_generated(root, &root.join("build.sh")));
+    assert!(is_generated(root, &root.join("build/a.o")));
+    assert!(is_generated(root, &root.join("libcmdep.a")));
+    assert!(is_generated(root, &root.join(".git/HEAD")));
+    assert!(is_generated(root, &root.join("sub/.conjure/state.kdl")));
   }
 }

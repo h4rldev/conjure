@@ -1,3 +1,63 @@
+# v0.6.0
+
+Highlights since 0.5.0.
+
+### Cross-compilation
+
+Set `compile.target` and Conjure builds for that triple: clang gets
+`--target=<triple>`, GCC gets a target-prefixed toolchain, `sysroot` is passed
+as `--sysroot=`, and `cc` has to be spelled out instead of guessed. Artifacts,
+objects, build state, dependency checkouts, and the dependency cache are scoped
+by the triple, so a host and a cross build can share one tree without
+overwriting each other. Dependencies receive `CC`, `CFLAGS`, `LDFLAGS`, `AR`,
+and `RANLIB` for the target plus the sysroot's pkg-config paths, and a local
+dependency is staged into the cache instead of being built in place. A cross
+link no longer tries the host linker first, so the `unrecognised emulation mode`
+noise is gone.
+
+### Test suites
+
+`tests { tests_src "src/tests" }` discovers one test per source file, and
+`tests_util "src/test_utils"` compiles shared helpers into every test instead of
+linking them; an explicit `tests` entry still wins. `conjure test` gained
+`--no-run`, `--skip <name>`, `--test-threads <n>`, and per-test
+`expected_status`. Each target gets its own row under a `Building tests` header,
+followed by a sorted `test result: ok | FAILED` summary and a `failed: ...`
+recap. A cross-built test runs through `runner "qemu-aarch64" "-L" "{sysroot}"`
+with `{bin}`, `{dir}`, `{target}`, and `{sysroot}` substituted, and running one
+without a runner is refused instead of executing it on the host.
+
+### Output that survives a pipe
+
+Off a terminal (piped, redirected, or under `CI`, `NO_COLOR`, `TERM=dumb`),
+Conjure appends one line per step instead of drawing a progress bar, keeps
+glyphs as plain text, and still reports each step's duration in whole units
+(`1s`, `2m`, `3h`, `1d`). On a terminal only the dimmed durations are new.
+
+### Manifest errors say what is wrong
+
+A missing required field is named (`missing required field `name``) instead of
+surfacing kdl's `invalid type: boolean `false``. Syntax errors in `conjure.kdl`
+and `conjure.lock` now name the file, point at the line and column, keep kdl's
+message and help, and print the offending line, in `conjure build`, `add`, `rm`,
+and `lock` alike.
+
+### Fixes
+
+- `conjure add` could write a manifest it could not read back: adjacent quoted
+  values were joined without a space, so the next `conjure rm` failed with a
+  parse error. Comment lines are no longer re-spaced either.
+- The test summary printed a truncated duration: `12s` came out as `1s`, and
+  `2m` as `2ms`.
+- Building a dependency no longer invalidates the other target's cache entry,
+  because generated paths are skipped when fingerprinting.
+
+### Smaller
+
+- `deps.rs`, `build.rs`, `cli.rs`, and the manifest parser were split into
+  focused modules, and the UI style is a value instead of process-wide state.
+  No behaviour change.
+
 # v0.5.0
 
 Highlights since 0.4.3.

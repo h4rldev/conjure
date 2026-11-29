@@ -21,7 +21,7 @@ use super::{
   compile::{
     C_SRCS, CPP_SRCS, collect_sources, find_sources, test_source_roots,
   },
-  deps::local_dep_fingerprint,
+  deps::{is_generated, local_dep_fingerprint},
   diag::ReadPath,
   proj_parse::{Dependency, Language, Project},
 };
@@ -172,7 +172,12 @@ fn file_fingerprint(
 /// generated artifacts, so it is a coarse key and can churn once after the first
 /// build; a conjure dep uses its `src` set instead.
 pub fn dir_fingerprint(dir: &Path, cache: &mut FileCache) -> Result<String> {
-  let files = collect_sources(dir, &[".".to_string()], &[])?;
+  // A dep's build tree changes as a side effect of building it, so hashing it
+  // makes every target's cache entry invalidate the other's.
+  let files: Vec<PathBuf> = collect_sources(dir, &[".".to_string()], &[])?
+    .into_iter()
+    .filter(|path| !is_generated(dir, path))
+    .collect();
   Ok(file_fingerprint(cache, &files)?.join(","))
 }
 
@@ -238,6 +243,16 @@ pub fn fingerprint(
 
   if let Some(arch) = compile.arch {
     items.push(format!("arch:{arch:?}"));
+  }
+
+  // `--target=`/`--sysroot=` are derived from the compiler and these two, so
+  // hashing the inputs also covers the flags.
+  if let Some(target) = &compile.target {
+    items.push(format!("target:{target}"));
+  }
+
+  if let Some(sysroot) = &compile.sysroot {
+    items.push(format!("sysroot:{sysroot}"));
   }
 
   if compile.export_all.unwrap_or(false) {
@@ -381,6 +396,7 @@ mod tests {
       src: None,
       pkg_config: None,
       r#ref: None,
+      ..Default::default()
     }
   }
 

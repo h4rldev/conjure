@@ -14,10 +14,11 @@
 /***********************************************************************/
 
 use super::{
+  diag::deserialize_kdl,
   proj_parse::{Remote, Transport},
   proj_write::fix_braces,
 };
-use kdl::{FormatConfigBuilder, de as kdl_deserial, se as kdl_serial};
+use kdl::{FormatConfigBuilder, se as kdl_serial};
 use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, io, path::Path};
@@ -45,7 +46,7 @@ impl LockFile {
   /// is a normal state (nothing pinned yet), not an error.
   pub fn load(path: impl AsRef<Path>) -> Result<Self> {
     match std::fs::read_to_string(path) {
-      Ok(text) => Ok(kdl_deserial::from_str(&text).into_diagnostic()?),
+      Ok(text) => deserialize_kdl(&text, "conjure.lock"),
       Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
       Err(e) => Err(e).into_diagnostic(),
     }

@@ -22,13 +22,14 @@ use super::{
   deps,
   proj_parse::{Compile, Flags, GeneratePc, Project},
   toolchain::{self, Toolchain},
-  ui::{StepStatus, Ui},
+  ui::{StepStatus, Ui, elapsed},
 };
 use miette::{IntoDiagnostic, Result};
 use std::{
   ffi::OsString,
   fs,
   path::{Path, PathBuf},
+  time::Instant,
 };
 
 /***********************************************************************/
@@ -99,11 +100,12 @@ fn shared_file_name(base: &str) -> String {
   }
 }
 
-/// The toolchain for a project, resolved without probing: only used to pick
-/// artifact names (static archive spelling), which needs no environment.
+/// The toolchain for a project, resolved without probing or validating: only
+/// used to pick artifact names (static archive spelling), which needs the
+/// dialect, not the target.
 fn project_toolchain(project: &Project) -> Toolchain {
   let compile = project.compile.as_ref().cloned().unwrap_or_default();
-  toolchain::resolve(&compile, &project.language)
+  toolchain::resolve_naming(&compile, &project.language)
 }
 
 fn static_token(tc: &Toolchain, is_static: bool) -> Option<String> {
@@ -304,7 +306,7 @@ fn try_raw_link(
   argv: &[String],
   env: &[(OsString, OsString)],
 ) -> Result<bool> {
-  Ok(ui.try_exec_env(dir, argv, env)?.is_none())
+  Ok(ui.try_exec_env(dir, argv, env)?.success(0))
 }
 
 #[cfg(unix)]
@@ -340,9 +342,12 @@ fn run_link(
   flags: &[String],
   configured: Option<&str>,
 ) -> Result<()> {
+  // A cross build must go through the driver: the raw linker is the host one
+  // and either rejects the foreign object or emits host code.
   let driver_only = configured.is_none()
     && (!spec.tc.supports_raw_link()
-      || flags.iter().any(|f| spec.tc.needs_driver(f)));
+      || flags.iter().any(|f| spec.tc.needs_driver(f))
+      || inputs.compile.target.is_some());
 
   match link_plan(spec.tc, configured, driver_only)? {
     LinkPlan::Driver { prefix } => run_driver(spec, inputs, flags, &prefix)?,
@@ -505,6 +510,12 @@ pub fn output_scoped(project: &Project, dir: &Path, root: &Path) -> bool {
   dir != root || project.siblings.as_ref().is_some_and(|s| !s.is_empty())
 }
 
+/// The target segment of an artifact path, when the project cross-builds.
+/// `output.name` bypasses it: that filename is placed literally.
+fn target_segment(project: &Project) -> Option<&str> {
+  project.compile.as_ref().and_then(|c| c.target.as_deref())
+}
+
 /// The exact binary path [`produce`] writes, honoring `output.bin`.
 pub fn binary_path(
   project: &Project,
@@ -521,10 +532,12 @@ pub fn binary_path(
   if scoped {
     out_dir = out_dir.join(&project.name);
   }
+  let mut out_dir = out_dir.join(profile_name);
+  if let Some(target) = target_segment(project) {
+    out_dir.push(target);
+  }
 
-  out_dir
-    .join(profile_name)
-    .join(binary_file_name(project.artifact_name()))
+  out_dir.join(binary_file_name(project.artifact_name()))
 }
 
 /// The exact library path [`produce`] writes, honoring `output.lib` and
@@ -547,7 +560,10 @@ pub fn library_path(
     out_dir = out_dir.join(&project.name);
   }
 
-  let out_dir = out_dir.join(profile_name);
+  let mut out_dir = out_dir.join(profile_name);
+  if let Some(target) = target_segment(project) {
+    out_dir.push(target);
+  }
   if project.is_library() {
     if project.want_static() {
       out_dir.join(
@@ -586,10 +602,11 @@ pub fn produce(
   root: &Path,
   profile_name: &str,
   inputs: &LinkInputs<'_>,
+  started: Instant,
 ) -> Result<()> {
   let output = project.output.as_ref();
   let symlink = output.and_then(|o| o.symlink_binaries).unwrap_or(false);
-  let tc = toolchain::resolve(inputs.compile, &project.language);
+  let tc = toolchain::resolve(inputs.compile, &project.language)?;
   let scoped = output_scoped(project, dir, root);
 
   if project.is_library() {
@@ -610,7 +627,11 @@ pub fn produce(
       }
       ui.println(
         Some(&StepStatus::Success),
-        format!("Built {}", lib.display()),
+        format!(
+          "Built {} ({})",
+          lib.display(),
+          elapsed(ui.style(), started.elapsed())
+        ),
       )?;
 
       if project.generate_pc.as_ref().is_none_or(|g| g.enabled()) {
@@ -632,7 +653,11 @@ pub fn produce(
       )?;
       ui.println(
         Some(&StepStatus::Success),
-        format!("Built {}", lib.display()),
+        format!(
+          "Built {} ({})",
+          lib.display(),
+          elapsed(ui.style(), started.elapsed())
+        ),
       )?;
 
       if project.generate_pc.as_ref().is_none_or(|g| g.enabled()) {
@@ -657,7 +682,11 @@ pub fn produce(
 
     ui.println(
       Some(&StepStatus::Success),
-      format!("Built {}", bin.display()),
+      format!(
+        "Built {} ({})",
+        bin.display(),
+        elapsed(ui.style(), started.elapsed())
+      ),
     )?;
 
     if project.generate_pc.as_ref().is_some_and(|g| g.enabled()) {

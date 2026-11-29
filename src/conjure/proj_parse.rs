@@ -15,11 +15,16 @@
 use miette::Result;
 use serde::{Deserialize, Serialize};
 use std::{
-  borrow::Cow,
   collections::{HashMap, HashSet},
   fs,
   path::{Path, PathBuf},
   string::String,
+};
+
+mod input;
+
+use self::input::{
+  de_kdl_bool, de_string_list, normalize_bare_bools, reject_unquoted_eq_flags,
 };
 
 /***********************************************************************/
@@ -221,15 +226,32 @@ impl TryFrom<Vec<String>> for BuildSystem {
     }
   }
 }
-
 /// A list of flags with merge semantics: `Append` adds to the base list, while
 /// `Replace` discards it. The distinction only matters for profile merges; a
 /// bare `c_flags -O2` parses as `Append`.
-#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-#[serde(try_from = "Vec<String>")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Flags {
   Append(Vec<String>),
   Replace(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for Flags {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    /// A one-token list is a scalar when it arrives through a buffered
+    /// `#[serde(flatten)]` node, and a sequence on the direct path.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+      One(String),
+      Many(Vec<String>),
+    }
+
+    let list = match Raw::deserialize(d)? {
+      Raw::One(s) => vec![s],
+      Raw::Many(v) => v,
+    };
+    Self::try_from(list).map_err(serde::de::Error::custom)
+  }
 }
 
 impl Default for Flags {
@@ -306,6 +328,14 @@ pub struct Compile {
   pub threads: Option<usize>,
   #[serde(default)]
   pub arch: Option<Arch>,
+  /// Target triple for a cross build; absent builds for the host. `arch` only
+  /// covers bitness, so it cannot stand in for this: the driver, artifacts, dep
+  /// cache and fingerprint are all scoped by the triple.
+  #[serde(default)]
+  pub target: Option<String>,
+  /// Sysroot for `target`, passed to the driver and to dep builds.
+  #[serde(default)]
+  pub sysroot: Option<String>,
   /// MSVC shared libraries only export `__declspec(dllexport)` symbols. When
   /// set, every external object symbol gets a generated `.def`, matching the
   /// default-visible API a library has on ELF/Mach-O. Ignored elsewhere.
@@ -339,6 +369,8 @@ impl Compile {
       pkg_config: p.pkg_config.clone().or_else(|| self.pkg_config.clone()),
       threads: p.threads.or(self.threads),
       arch: p.arch.or(self.arch),
+      target: p.target.clone().or_else(|| self.target.clone()),
+      sysroot: p.sysroot.clone().or_else(|| self.sysroot.clone()),
       export_all: p.export_all.or(self.export_all),
     }
   }
@@ -351,7 +383,7 @@ pub struct Sibling {
   pub path: String,
 }
 
-#[derive(Deserialize, Clone, Serialize, Debug)]
+#[derive(Deserialize, Clone, Default, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Test {
   #[serde(default)]
@@ -362,6 +394,71 @@ pub struct Test {
   pub c_flags: Option<Flags>,
   #[serde(default)]
   pub ld_flags: Option<Flags>,
+  /// How to start the binary; `{bin}` and `{dir}` are substituted, and the
+  /// binary is appended when `{bin}` is absent. Unset runs it directly.
+  #[serde(default)]
+  pub runner: Option<Flags>,
+  /// Arguments for the test binary, after the binary or the runner's `{bin}`.
+  #[serde(default)]
+  pub args: Option<Flags>,
+  /// Environment for this test only, layered over the inherited one.
+  #[serde(default)]
+  pub env: Option<HashMap<String, String>>,
+  /// Seconds before the child is killed. Unset waits forever.
+  #[serde(default)]
+  pub timeout: Option<u64>,
+  /// Exit status that counts as a pass. Unset means 0.
+  #[serde(default)]
+  pub expected_status: Option<i32>,
+}
+
+/// The `tests` node: settings shared by every test, plus named entries.
+///
+/// The settings live here rather than on `Project` so a profile can override
+/// them with the same block it uses to add a test.
+#[derive(Deserialize, Clone, Default, Serialize, Debug)]
+pub struct Tests {
+  /// Directory (or files) whose sources become tests, one per file stem.
+  #[serde(default, rename = "tests_src")]
+  pub src: Option<Flags>,
+  /// Sources compiled into every test but never tests themselves.
+  #[serde(default, rename = "tests_util")]
+  pub util: Option<Flags>,
+  #[serde(flatten)]
+  pub named: HashMap<String, Test>,
+}
+
+impl Tests {
+  /// Overlay `over` on `base` the way profiles fold: settings replace, named
+  /// tests merge by name.
+  fn merged(base: Option<&Tests>, over: Option<&Tests>) -> Option<Tests> {
+    match (base, over) {
+      (base, None) => base.cloned(),
+      (None, over) => over.cloned(),
+      (Some(base), Some(over)) => {
+        let mut named = base.named.clone();
+        named.extend(over.named.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Some(Tests {
+          src: over.src.clone().or_else(|| base.src.clone()),
+          util: over.util.clone().or_else(|| base.util.clone()),
+          named,
+        })
+      }
+    }
+  }
+
+  /// The named tests: explicit entries plus any discovered ones.
+  pub fn iter(&self) -> impl Iterator<Item = (&String, &Test)> {
+    self.named.iter()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.named.is_empty()
+  }
+
+  pub fn contains_key(&self, name: &str) -> bool {
+    self.named.contains_key(name)
+  }
 }
 
 #[derive(Deserialize, Default, Clone, Serialize, Debug)]
@@ -411,6 +508,13 @@ pub struct Dependency {
   pub pkg_config: Option<Vec<String>>,
   #[serde(default)]
   pub r#ref: Option<String>,
+  /// Environment for this dependency's build, layered over the inherited one.
+  /// Cross builds also get target defaults here unless this overrides them.
+  #[serde(default)]
+  pub env: Option<HashMap<String, String>>,
+  /// Extra arguments appended to every command the build system runs.
+  #[serde(default)]
+  pub args: Option<Flags>,
 }
 
 impl Dependency {
@@ -560,10 +664,14 @@ pub struct Profile {
   pub threads: Option<usize>,
   #[serde(default)]
   pub arch: Option<Arch>,
+  #[serde(default)]
+  pub target: Option<String>,
+  #[serde(default)]
+  pub sysroot: Option<String>,
   #[serde(default, deserialize_with = "de_kdl_bool")]
   pub export_all: Option<bool>,
   #[serde(default)]
-  pub tests: Option<HashMap<String, Test>>,
+  pub tests: Option<Tests>,
   #[serde(default)]
   pub dependencies: Option<HashMap<String, Dependency>>,
 
@@ -581,6 +689,8 @@ impl Profile {
     self.linker = other.linker.clone().or(self.linker);
     self.standard = other.standard.clone().or(self.standard);
     self.arch = other.arch.or(self.arch);
+    self.target = other.target.clone().or(self.target);
+    self.sysroot = other.sysroot.clone().or(self.sysroot);
     self.export_all = other.export_all.or(self.export_all);
     self.threads = other.threads.or(self.threads);
     self.artifact = other.artifact.clone().or(self.artifact);
@@ -593,7 +703,7 @@ impl Profile {
     self.ld_flags =
       merge_flags(self.ld_flags.as_ref(), other.ld_flags.as_ref());
     self.pkg_config = other.pkg_config.clone().or(self.pkg_config);
-    self.tests = merge_map(self.tests.as_ref(), other.tests.as_ref());
+    self.tests = Tests::merged(self.tests.as_ref(), other.tests.as_ref());
     self.dependencies =
       merge_map(self.dependencies.as_ref(), other.dependencies.as_ref());
     self.extends = None;
@@ -666,12 +776,42 @@ pub fn slugify(input: &str) -> String {
     .join("-")
 }
 
+/// A field the manifest has to spell out. kdl offers an absent child node to
+/// the field's deserializer as `false`, which reads as a type error on a
+/// string; `deserialize_option` sees the same omission as `None`, so take that
+/// path and name the field instead.
+fn de_required<'de, D, T>(d: D, field: &'static str) -> Result<T, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  use serde::de::Error;
+  Option::<T>::deserialize(d)?.ok_or_else(|| {
+    D::Error::custom(format!("missing required field `{field}`"))
+  })
+}
+
 /// Serde adapter applying [`slugify`] to the project name on read.
 fn de_slugify<'de, D>(d: D) -> Result<String, D::Error>
 where
   D: serde::Deserializer<'de>,
 {
-  Ok(slugify(&String::deserialize(d)?))
+  let name: String = de_required(d, "name")?;
+  Ok(slugify(&name))
+}
+
+fn de_language<'de, D>(d: D) -> Result<Language, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  de_required(d, "language")
+}
+
+fn de_project_type<'de, D>(d: D) -> Result<ProjectType, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  de_required(d, "type")
 }
 
 /// Serde adapter defaulting an absent `link` field to [`Linkage::Dynamic`].
@@ -687,275 +827,6 @@ where
   }
 }
 
-/// Accept a bool written as `#true`/`#false` (KDL v2) or `"true"`/`"false"`.
-fn de_kdl_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
-where
-  D: serde::Deserializer<'de>,
-{
-  struct Bool;
-  impl<'de> serde::de::Visitor<'de> for Bool {
-    type Value = Option<bool>;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-      f.write_str("`#true`/`#false` or `\"true\"`/`\"false\"`")
-    }
-    fn visit_bool<E: serde::de::Error>(
-      self,
-      v: bool,
-    ) -> Result<Self::Value, E> {
-      Ok(Some(v))
-    }
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-      match v {
-        "true" => Ok(Some(true)),
-        "false" => Ok(Some(false)),
-        other => Err(E::custom(format!("expected true/false, got {other:?}"))),
-      }
-    }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-      Ok(None)
-    }
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-      Ok(None)
-    }
-    fn visit_some<D2: serde::Deserializer<'de>>(
-      self,
-      d: D2,
-    ) -> Result<Self::Value, D2::Error> {
-      d.deserialize_any(Bool)
-    }
-  }
-  d.deserialize_option(Bool)
-}
-
-/// Accept a node argument as either a single string or a list of them. Needed
-/// inside the untagged [`GeneratePc`], where kdl's buffered form flattens a lone
-/// argument to a scalar that `Vec<String>` rejects.
-fn de_string_list<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
-where
-  D: serde::Deserializer<'de>,
-{
-  struct V;
-  impl<'de> serde::de::Visitor<'de> for V {
-    type Value = Option<Vec<String>>;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-      f.write_str("A string or a list of strings")
-    }
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-      Ok(Some(vec![v.to_string()]))
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-      self,
-      mut seq: A,
-    ) -> Result<Self::Value, A::Error> {
-      let mut out = Vec::new();
-      while let Some(s) = seq.next_element::<String>()? {
-        out.push(s);
-      }
-      Ok(Some(out))
-    }
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-      Ok(None)
-    }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-      Ok(None)
-    }
-    fn visit_some<D2: serde::Deserializer<'de>>(
-      self,
-      d: D2,
-    ) -> Result<Self::Value, D2::Error> {
-      d.deserialize_any(V)
-    }
-  }
-  d.deserialize_option(V)
-}
-
-/// Rewrite bare `true`/`false` values to KDL v2 keywords.
-///
-/// KDL v2 reserves those words (`#true`/`#false` are the keywords), so writing
-/// `symlink_binaries true` is a syntax error even though bare identifiers are
-/// the norm everywhere else in the manifest. This rewrite runs before parsing
-/// and skips strings and comments; a `true` inside either is left untouched.
-fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
-  if !input.contains("true") && !input.contains("false") {
-    return Cow::Borrowed(input);
-  }
-
-  /// KDL identifier characters, including `#` so `#true` stays one token.
-  fn token_char(c: char) -> bool {
-    !(c.is_whitespace()
-      || matches!(
-        c,
-        '\\' | '/' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | '"' | '='
-      ))
-  }
-
-  let chars: Vec<char> = input.chars().collect();
-  let mut out = String::with_capacity(input.len() + 8);
-  let mut i = 0;
-  while i < chars.len() {
-    let c = chars[i];
-
-    if c == '/' && chars.get(i + 1) == Some(&'/') {
-      while i < chars.len() && chars[i] != '\n' {
-        out.push(chars[i]);
-        i += 1;
-      }
-      continue;
-    }
-
-    if c == '/' && chars.get(i + 1) == Some(&'*') {
-      let mut depth = 0;
-      while i < chars.len() {
-        match (chars[i], chars.get(i + 1)) {
-          ('/', Some('*')) => {
-            depth += 1;
-            out.push('/');
-            out.push('*');
-            i += 2;
-          }
-          ('*', Some('/')) => {
-            depth -= 1;
-            out.push('*');
-            out.push('/');
-            i += 2;
-            if depth == 0 {
-              break;
-            }
-          }
-          (c, _) => {
-            out.push(c);
-            i += 1;
-          }
-        }
-      }
-      continue;
-    }
-
-    if c == '#' {
-      let hashes = chars[i..].iter().take_while(|&&c| c == '#').count();
-      if chars.get(i + hashes) == Some(&'"') {
-        for _ in 0..=hashes {
-          out.push(chars[i]);
-          i += 1;
-        }
-        while i < chars.len() {
-          if chars[i] == '"'
-            && chars[i + 1..]
-              .iter()
-              .take(hashes)
-              .filter(|&&c| c == '#')
-              .count()
-              == hashes
-          {
-            for _ in 0..=hashes {
-              out.push(chars[i]);
-              i += 1;
-            }
-            break;
-          }
-          out.push(chars[i]);
-          i += 1;
-        }
-        continue;
-      }
-    }
-
-    if c == '"' {
-      let triple =
-        chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"');
-      for _ in 0..if triple { 3 } else { 1 } {
-        out.push('"');
-        i += 1;
-      }
-      while i < chars.len() {
-        if chars[i] == '\\' {
-          out.push('\\');
-          i += 1;
-          if let Some(&c) = chars.get(i) {
-            out.push(c);
-            i += 1;
-          }
-        } else if chars[i] == '"'
-          && (!triple
-            || (chars.get(i + 1) == Some(&'"')
-              && chars.get(i + 2) == Some(&'"')))
-        {
-          for _ in 0..if triple { 3 } else { 1 } {
-            out.push('"');
-            i += 1;
-          }
-          break;
-        } else {
-          out.push(chars[i]);
-          i += 1;
-        }
-      }
-      continue;
-    }
-
-    if token_char(c) {
-      let start = i;
-      while i < chars.len() && token_char(chars[i]) {
-        i += 1;
-      }
-      let token: String = chars[start..i].iter().collect();
-      if token == "true" || token == "false" {
-        out.push('#');
-      }
-      out.push_str(&token);
-      continue;
-    }
-
-    out.push(c);
-    i += 1;
-  }
-  Cow::Owned(out)
-}
-
-/// Node names whose arguments are flags or paths. A `name=value` argument under
-/// one of these is parsed by KDL as a node property and never reaches the field,
-/// so reject it with a quoting hint instead of dropping it silently. This is how
-/// `-DFOO=1` and `-fsanitize=address` were vanishing.
-const VALUE_NODES: &[&str] = &["c_flags", "ld_flags", "include", "src"];
-
-fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
-  fn walk(node: &kdl::KdlNode, bad: &mut Vec<String>) {
-    if VALUE_NODES.contains(&node.name().value()) {
-      for entry in node.entries() {
-        if let Some(name) = entry.name() {
-          let value = entry
-            .value()
-            .as_string()
-            .map(str::to_string)
-            .unwrap_or_else(|| entry.value().to_string());
-          let item = format!("{}={}", name.value(), value);
-          bad.push(format!(
-            "`{item}` is parsed as a KDL property and dropped; quote it as `\"{item}\"`"
-          ));
-        }
-      }
-    }
-    if let Some(children) = node.children() {
-      for child in children.nodes() {
-        walk(child, bad);
-      }
-    }
-  }
-
-  // A syntax error is reported by the deserialize step; only inspect valid docs.
-  let Ok(doc) = input.parse::<kdl::KdlDocument>() else {
-    return Ok(());
-  };
-  let mut bad = Vec::new();
-  for node in doc.nodes() {
-    walk(node, &mut bad);
-  }
-  if let Some(first) = bad.into_iter().next() {
-    return Err(Error::Validate(miette::miette!("{first}")));
-  }
-  Ok(())
-}
-
 /// The project file format.
 ///
 /// # Schema
@@ -967,26 +838,29 @@ fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
 ///   type: string (binary | library)
 ///   link: string (dynamic | static; default dynamic)
 ///   artifact: string (name of the artifact; defaults to name)
+///   version: string (default for the generated `.pc`; optional)
+///   license: string
+///   authors: [string]
+///   description: string
 ///   generate_pc: bool | object (write a `.pc` for a library; default true).
 ///     `#false` disables it. A block sets `enabled`, `prefix` (install prefix;
 ///     default stays relocatable), `version`/`description` (default the
 ///     project's), and `requires` (extra `Requires.private` packages; the deps'
 ///     `pkg_config` names are added automatically).
-///   license: string
-///   authors: [string]
-///   description: string
 ///
 ///   compile {
 ///     src: [string] (source roots: directories to recurse or exact files; defaults to ["src"])
-///     cc: string (path to the compiler, defaults to cc)
+///     cc: string (path to the compiler, defaults to cc; required with target)
 ///     linker: string (path to the linker, defaults to the compiler)
 ///     standard: string (e.g. "c11", "gnu17", "c++20")
 ///     include: [string] (include dirs, each becomes -I<dir>)
-///     c_flags: [string]
+///     c_flags: [string] (preface with replace to drop the base flags)
 ///     ld_flags: [string]
 ///     pkg_config: [string] (system packages resolved via pkg-config for cflags/libs)
 ///     threads: int (parallelism for compiling and dep builds)
 ///     arch: string (native | x86 | x64 | arm64; default native)
+///     target: string (cross triple; scopes artifacts, state, and dep checkouts)
+///     sysroot: string (passed to the driver and to dep builds)
 ///     export_all: bool (MSVC only: export every external symbol from a shared
 ///       library via a generated `.def`; default false)
 ///   }
@@ -997,20 +871,32 @@ fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
 ///   }
 ///
 ///   tests {
+///     tests_src: [string] (dirs or files discovered as tests, one per file stem)
+///     tests_util: [string] (sources compiled into every test, never run themselves)
 ///     name {
 ///       src: [string] (source roots for this test binary; the project must be
 ///       `type library` since the test links it)
-///       include: [string] (dirs relative to the dep root, each becomes -I<dep>/<dir>)
+///       include: [string] (extra include dirs for this test, each becomes -I<dir>)
 ///       c_flags: [string] (c_flags to apply to the test binary)
 ///       ld_flags: [string] (ld_flags to apply to the test binary)
+///       runner: [string] (how to start the binary; {bin} {dir} {target} {sysroot}
+///       are substituted, and the binary is appended when {bin} is absent)
+///       args: [string] (arguments for the binary)
+///       env: {string: string} (layered over the inherited environment)
+///       timeout: int (seconds before the child is killed; unset waits forever)
+///       expected_status: int (exit status that counts as a pass; default 0)
 ///     }
 ///   }
 ///
 ///   profiles {
 ///     name: string {
-///       type, link, cc, linker, standard, arch, artifact, generate_pc: scalar overrides
+///       extends: [string] (profiles inherited first, in listed order)
+///       type, link, cc, linker, standard, arch, artifact, threads, target,
+///       sysroot, export_all, pkg_config: scalar overrides
 ///       c_flags, ld_flags, src, include: [string] (preface with replace to replace the base)
-///       dependencies: same shape as the top-level dependencies
+///       generate_pc, output: blocks merged field by field
+///       tests: tests_src/tests_util replace, named entries merge
+///       dependencies: same shape as the top-level dependencies, merged by name
 ///     }
 ///   }
 ///
@@ -1026,12 +912,15 @@ fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
 ///       src: [string] (dir-or-file source roots, for manifestless `build: conjure` deps)
 ///       pkg_config: [string] (packages resolved via pkg-config for cflags/libs)
 ///       ref: string (branch, tag, or commit to pin; default tracks the default branch)
+///       env: {string: string} (layered over the inherited environment for the build)
+///       args: [string] (appended to every command the build system runs)
 ///     }
 ///   }
 ///
 ///   output {
 ///     bin: string (directory for binaries; default "bin")
 ///     lib: string (directory for libraries; default "lib")
+///     name: string (literal artifact filename; no platform prefix, profile, or target)
 ///     symlink_binaries: bool (symlink the built binary into the project root; default false)
 ///   }
 /// }
@@ -1041,9 +930,11 @@ fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
 pub struct Project {
   #[serde(deserialize_with = "de_slugify")]
   pub name: String,
+
+  #[serde(deserialize_with = "de_language")]
   pub language: Language,
 
-  #[serde(rename = "type")]
+  #[serde(rename = "type", deserialize_with = "de_project_type")]
   pub ty: ProjectType,
 
   #[serde(default, deserialize_with = "de_linkage")]
@@ -1074,7 +965,7 @@ pub struct Project {
   pub siblings: Option<HashMap<String, Sibling>>,
 
   #[serde(default)]
-  pub tests: Option<HashMap<String, Test>>,
+  pub tests: Option<Tests>,
 
   #[serde(default)]
   pub profiles: Option<HashMap<String, Profile>>,
@@ -1182,10 +1073,7 @@ impl Project {
     }
 
     if let Some(tests) = &p.tests {
-      let merged = out.tests.get_or_insert_with(Default::default);
-      for (k, v) in tests {
-        merged.insert(k.clone(), v.clone());
-      }
+      out.tests = Tests::merged(out.tests.as_ref(), Some(tests));
     }
 
     out
@@ -1260,7 +1148,11 @@ impl Project {
 
   /// Read and parse a manifest from disk.
   pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
-    Self::from_str(&fs::read_to_string(path)?)
+    let path = path.as_ref();
+    let mut project = Self::from_str(&fs::read_to_string(path)?)?;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    super::compile::discover_tests(&mut project, dir)?;
+    Ok(project)
   }
 }
 
@@ -1375,6 +1267,20 @@ mod tests {
   }
 
   #[test]
+  fn test_runner_fields_parse() {
+    let project = parse(
+      "project {\n  name t\n  language c\n  type library\n  tests {\n    unit {\n      src \"tests/unit.c\"\n      runner \"qemu-aarch64\" \"-L\" \"{dir}\"\n      args \"--fast\"\n      env { FOO bar }\n      timeout 30\n      expected_status 3\n    }\n  }\n}\n",
+    );
+    let test = project.tests.as_ref().unwrap().named.get("unit").unwrap();
+    assert_eq!(test.timeout, Some(30));
+    assert_eq!(test.expected_status, Some(3));
+    assert_eq!(
+      test.env.as_ref().unwrap().get("FOO").map(String::as_str),
+      Some("bar")
+    );
+  }
+
+  #[test]
   fn project_type_and_linkage_parse() {
     assert_eq!(
       ProjectType::try_from("binary".to_string()).unwrap(),
@@ -1402,6 +1308,21 @@ mod tests {
     let p = parse("project {\n  name t\n  language c\n  type binary\n}\n");
     assert_eq!(p.link, Linkage::Dynamic);
     assert!(!p.want_static());
+  }
+
+  #[test]
+  fn missing_required_field_is_named() {
+    for (src, field) in [
+      ("project {\n  name t\n  language c\n}\n", "type"),
+      ("project {\n  name t\n  type binary\n}\n", "language"),
+      ("project {\n  language c\n  type binary\n}\n", "name"),
+    ] {
+      let err = Project::from_str(src).unwrap_err().to_string();
+      assert!(
+        err.contains(&format!("missing required field `{field}`")),
+        "{err}"
+      );
+    }
   }
 
   #[test]
@@ -1465,6 +1386,17 @@ mod tests {
     let p = project.profiles.as_ref().unwrap().get("prod").unwrap();
     let compile = project.with_profile(Some(p)).compile.unwrap();
     assert_eq!(compile.export_all, Some(true));
+  }
+
+  #[test]
+  fn target_and_sysroot_are_profile_mergeable() {
+    let project = parse(
+      "project {\n  name t\n  language c\n  type library\n  compile {\n    target \"x86_64-linux-gnu\"\n  }\n  profiles {\n    arm {\n      target \"aarch64-linux-gnu\"\n      sysroot \"/opt/sysroot\"\n    }\n  }\n}\n",
+    );
+    let p = project.profiles.as_ref().unwrap().get("arm").unwrap();
+    let compile = project.with_profile(Some(p)).compile.unwrap();
+    assert_eq!(compile.target.as_deref(), Some("aarch64-linux-gnu"));
+    assert_eq!(compile.sysroot.as_deref(), Some("/opt/sysroot"));
   }
 
   #[test]

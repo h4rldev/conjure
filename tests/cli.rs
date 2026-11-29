@@ -64,6 +64,52 @@ fn combined(out: &Output) -> String {
   )
 }
 
+/// Count `name` rows in stderr, ignoring a trailing duration and the failure
+/// recap.
+fn row_lines(stderr: &str, name: &str) -> usize {
+  stderr
+    .lines()
+    .map(|line| line.split(" (").next().unwrap_or(line))
+    .filter(|line| line.ends_with(&format!(" {name}")))
+    .filter(|line| !line.starts_with("failed: "))
+    .count()
+}
+
+/// A dynamic library named `core` with the given `tests` entries, plus a header
+/// and source the tests link against.
+fn test_fixture(name: &str, tests: &str) -> PathBuf {
+  let dir = tmp(name);
+  write(
+    &dir.join("conjure.kdl"),
+    &format!(
+      r#"project {{
+  name core
+  language c
+  type library
+  link dynamic
+  compile {{ standard c11 }}
+  tests {{
+{tests}
+  }}
+}}
+"#
+    ),
+  );
+  write(
+    &dir.join("src").join("core.c"),
+    r#"
+#if defined(_MSC_VER)
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+EXPORT int core(void) { return 42; }
+"#,
+  );
+  write(&dir.join("src").join("core.h"), "int core(void);\n");
+  dir
+}
+
 fn exe(name: &str) -> String {
   if cfg!(windows) {
     format!("{name}.exe")
@@ -85,6 +131,12 @@ fn shared(name: &str) -> String {
 /// These build through the real `cc`/`ar`; skip quietly where there is none.
 fn have_cc() -> bool {
   cfg!(windows) || Command::new("cc").arg("--version").output().is_ok()
+}
+
+/// The cross tests use clang's `--target` with the host triple, so they need
+/// clang but no cross toolchain.
+fn have_clang() -> bool {
+  Command::new("clang").arg("--version").output().is_ok()
 }
 
 fn have_git() -> bool {
@@ -689,6 +741,72 @@ fn make_dep_builds_and_links() {
   assert!(Command::new(&bin).status().unwrap().success());
 }
 
+const STAGED_MAKEFILE: &str = "all: libgreet.a\n\
+libgreet.a: greet.o\n\
+\t@echo \"$(CC)\" > cc.txt\n\
+\tar rcs $@ $^\n\
+greet.o: greet.c\n\
+\t$(CC) -c $< -o $@\n";
+
+#[test]
+fn cross_local_dep_builds_from_a_staged_copy() {
+  if !have_cc() || !have_make() || !have_clang() {
+    return;
+  }
+  let base = tmp("dep_stage");
+
+  let mk = base.join("mkdep");
+  write(&mk.join("Makefile"), STAGED_MAKEFILE);
+  write(&mk.join("greet.h"), "#pragma once\nint greet(void);\n");
+  write(&mk.join("greet.c"), "int greet(void) { return 42; }\n");
+
+  let app = base.join("app");
+  write(
+    &app.join("conjure.kdl"),
+    r#"project {
+  name app
+  language c
+  type binary
+  link dynamic
+  compile { standard c11 }
+  profiles {
+    alt {
+      cc clang
+      target "x86_64-unknown-linux-gnu"
+    }
+  }
+  dependencies {
+    mk {
+      local "../mkdep"
+      build make
+    }
+  }
+}
+"#,
+  );
+  write(
+    &app.join("src/main.c"),
+    "#include \"greet.h\"\nint main(void) { return greet() == 42 ? 0 : 1; }\n",
+  );
+
+  conjure(&app, &["build"]);
+  let host_cc = std::fs::read_to_string(mk.join("cc.txt")).unwrap();
+
+  conjure(&app, &["build", "-p", "alt"]);
+  let staged = app.join(".conjure/deps/x86_64-unknown-linux-gnu/mk");
+  assert!(staged.join("libgreet.a").is_file());
+  let staged_cc = std::fs::read_to_string(staged.join("cc.txt")).unwrap();
+  assert!(staged_cc.contains("clang"), "staged build ran {staged_cc}");
+  assert_eq!(
+    std::fs::read_to_string(mk.join("cc.txt")).unwrap(),
+    host_cc,
+    "a cross build must not build in the local dependency's tree"
+  );
+
+  conjure(&app, &["build"]);
+  assert_eq!(std::fs::read_to_string(mk.join("cc.txt")).unwrap(), host_cc);
+}
+
 #[test]
 fn sibling_profiles_resolve_independently() {
   if !have_cc() {
@@ -1047,6 +1165,122 @@ EXPORT int core(void) { return 42; }
       .join("default")
       .join(exe("unit"))
       .is_file()
+  );
+}
+
+#[test]
+fn test_ui_resolves_one_row_per_target() {
+  if !have_cc() {
+    return;
+  }
+  let dir = tmp("test_ui_rows");
+
+  let manifest = r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile { standard c11 }
+  tests {
+    alpha { src "src/test/alpha.c" }
+    beta { src "src/test/beta.c" }
+  }
+}
+"#;
+  write(&dir.join("conjure.kdl"), manifest);
+  write(
+    &dir.join("src").join("core.c"),
+    r#"
+#if defined(_MSC_VER)
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+EXPORT int core(void) { return 42; }
+"#,
+  );
+  write(&dir.join("src").join("core.h"), "int core(void);\n");
+  for name in ["alpha", "beta"] {
+    write(
+      &dir.join("src").join("test").join(format!("{name}.c")),
+      "#include \"../core.h\"\nint main(void) { return core() == 42 ? 0 : 1; }\n",
+    );
+  }
+
+  let out = conjure(&dir, &["test"]);
+  let err = String::from_utf8_lossy(&out.stderr);
+
+  for name in ["alpha", "beta"] {
+    assert_eq!(row_lines(&err, name), 1, "stderr:\n{err}");
+  }
+
+  let last = err.lines().last().unwrap_or_default();
+  assert!(
+    last
+      .split(" (")
+      .next()
+      .unwrap_or(last)
+      .ends_with(" Building tests"),
+    "header should resolve last:\n{err}"
+  );
+  // Plain mode logs one line per compile step, so each source is named once and
+  // the progress ticks (which name the bar, not a file) do not inflate it.
+  for src in ["core.c", "alpha.c", "beta.c"] {
+    assert_eq!(err.matches(src).count(), 1, "stderr:\n{err}");
+  }
+  assert!(!err.contains("\x1b[?25"), "stderr:\n{err}");
+}
+
+#[test]
+fn test_ui_marks_only_the_broken_target() {
+  if !have_cc() {
+    return;
+  }
+  let dir = tmp("test_ui_failure");
+  let manifest = r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile { standard c11 }
+  tests {
+    alpha { src "src/test/alpha.c" }
+    beta { src "src/test/beta.c" }
+  }
+}
+"#;
+  write(&dir.join("conjure.kdl"), manifest);
+  write(
+    &dir.join("src").join("core.c"),
+    "int core(void) { return 42; }\n",
+  );
+  write(&dir.join("src").join("core.h"), "int core(void);\n");
+  write(
+    &dir.join("src").join("test").join("alpha.c"),
+    "#include \"../core.h\"\nint main(void) { return core() == 42 ? 0 : 1; }\n",
+  );
+  write(
+    &dir.join("src").join("test").join("beta.c"),
+    "int main(void) { return ; }\n",
+  );
+
+  let out = run(&dir, &["test"]);
+  assert!(!out.status.success());
+  let err = String::from_utf8_lossy(&out.stderr);
+
+  assert!(
+    err.lines().any(|line| {
+      let line = line.split(" (").next().unwrap_or(line);
+      line.contains('✗') && line.ends_with(" beta")
+    }),
+    "broken target must have a failed row:\n{err}"
+  );
+  assert!(
+    err.lines().any(|line| {
+      let line = line.split(" (").next().unwrap_or(line);
+      line.contains('✗') && line.ends_with(" Building tests")
+    }),
+    "header must fail with the batch:\n{err}"
   );
 }
 
@@ -1790,4 +2024,511 @@ fn finds_manifest_in_ancestor() {
   let out = run(&sub, &["build"]);
   assert!(out.status.success(), "{}", combined(&out));
   assert!(dir.join("bin").join("default").join(exe("hello")).is_file());
+}
+
+#[test]
+fn test_reports_pass_fail_and_failing_output() {
+  if !have_cc() {
+    return;
+  }
+  let dir = test_fixture(
+    "test_reports",
+    r#"    pass { src "src/test/pass.c" }
+    fail { src "src/test/fail.c" }"#,
+  );
+  write(
+    &dir.join("src/test/pass.c"),
+    "#include \"../core.h\"\n#include <stdio.h>\nint main(void) {\n  printf(\"passing output\\n\");\n  return core() == 42 ? 0 : 1;\n}\n",
+  );
+  write(
+    &dir.join("src/test/fail.c"),
+    "#include \"../core.h\"\n#include <stdio.h>\nint main(void) {\n  printf(\"failing output\\n\");\n  return 3;\n}\n",
+  );
+
+  let out = run(&dir, &["test"]);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+
+  assert!(!out.status.success());
+  assert!(
+    stderr.contains("test result: FAILED. 1 passed; 1 failed"),
+    "{stderr}"
+  );
+  assert!(stderr.contains("failed: fail"), "{stderr}");
+  assert!(stderr.contains("failing output"), "{stderr}");
+  assert!(!stderr.contains("passing output"), "{stderr}");
+  assert_eq!(row_lines(&stderr, "pass"), 1);
+  assert_eq!(row_lines(&stderr, "fail"), 1);
+}
+
+#[test]
+fn no_run_builds_without_running() {
+  if !have_cc() {
+    return;
+  }
+  let dir =
+    test_fixture("test_no_run", r#"    unit { src "src/test/unit.c" }"#);
+  write(
+    &dir.join("src/test/unit.c"),
+    "#include \"../core.h\"\n#include <stdio.h>\nint main(void) {\n  printf(\"executed\\n\");\n  return 0;\n}\n",
+  );
+
+  let out = conjure(&dir, &["test", "--no-run"]);
+  let text = combined(&out);
+
+  assert!(!text.contains("executed"), "{text}");
+  assert!(!text.contains("test result:"), "{text}");
+  assert!(dir.join("bin/unit/default").join(exe("unit")).is_file());
+}
+
+#[test]
+fn expected_status_and_skip_decide_the_outcome() {
+  if !have_cc() {
+    return;
+  }
+  let dir = test_fixture(
+    "test_expected",
+    r#"    three {
+      src "src/test/three.c"
+      expected_status 3
+    }
+    broken { src "src/test/broken.c" }"#,
+  );
+  write(
+    &dir.join("src/test/three.c"),
+    "#include \"../core.h\"\nint main(void) { return 3; }\n",
+  );
+  write(
+    &dir.join("src/test/broken.c"),
+    "#include \"../core.h\"\nint main(void) { return 1; }\n",
+  );
+
+  assert!(!run(&dir, &["test"]).status.success());
+
+  let out = conjure(&dir, &["test", "three", "--skip", "broken"]);
+  assert!(
+    combined(&out).contains("test result: ok. 1 passed"),
+    "{}",
+    combined(&out)
+  );
+}
+
+#[test]
+#[cfg(unix)]
+fn timeout_kills_a_slow_test() {
+  if !have_cc() {
+    return;
+  }
+  let dir = test_fixture(
+    "test_timeout",
+    r#"    slow {
+      src "src/test/slow.c"
+      timeout 1
+    }"#,
+  );
+  write(
+    &dir.join("src/test/slow.c"),
+    "#include \"../core.h\"\n#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n",
+  );
+
+  let out = run(&dir, &["test"]);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+
+  assert!(!out.status.success());
+  assert!(stderr.contains("timed out"), "{stderr}");
+}
+
+#[test]
+#[cfg(unix)]
+fn runner_argv_gets_the_binary_then_the_args() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = test_fixture(
+    "test_runner",
+    r#"    unit {
+      src "src/test/unit.c"
+      runner "sh" "run.sh"
+      args "--fast"
+    }"#,
+  );
+
+  write(
+    &dir.join("src/test/unit.c"),
+    "int main(void) { return 1; }\n",
+  );
+
+  // The runner never mentions {bin}, so the binary must be appended after it.
+  write(&dir.join("run.sh"), "printf '%s\\n' \"$@\" > args.txt\n");
+  conjure(&dir, &["test"]);
+
+  let args = std::fs::read_to_string(dir.join("args.txt")).unwrap();
+  let args: Vec<&str> = args.lines().collect();
+  // `$@` excludes `$0`, so `run.sh` itself is not in the list.
+  assert_eq!(args.len(), 2, "{args:?}");
+  assert!(
+    args[0].ends_with(&format!("bin/unit/default/{}", exe("unit"))),
+    "{args:?}"
+  );
+  assert_eq!(args[1], "--fast");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_crashing_test_is_reported_as_a_signal() {
+  if !have_cc() {
+    return;
+  }
+  let dir = test_fixture(
+    "test_signal",
+    r#"    crash {
+      src "src/test/crash.c"
+    }"#,
+  );
+  write(
+    &dir.join("src/test/crash.c"),
+    "#include <signal.h>\nint main(void) {\n  raise(SIGSEGV);\n  return 0;\n}\n",
+  );
+
+  let out = run(&dir, &["test"]);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+
+  assert!(!out.status.success());
+  assert!(stderr.contains("killed by signal 11"), "{stderr}");
+  assert!(
+    stderr.contains("test result: FAILED. 0 passed; 1 failed"),
+    "{stderr}"
+  );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn target_scopes_artifacts_and_driver_flags() {
+  if !have_clang() {
+    return;
+  }
+
+  let dir = tmp("cross_scope");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    cc clang
+    target "x86_64-unknown-linux-gnu"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+
+  conjure(&dir, &["build"]);
+
+  let lib = dir.join("lib/default/x86_64-unknown-linux-gnu");
+  assert!(
+    lib.join(shared("core")).is_file(),
+    "artifact is target scoped"
+  );
+  assert!(
+    !dir.join("lib/default").join(shared("core")).exists(),
+    "no unscoped artifact"
+  );
+  assert!(
+    dir
+      .join(".conjure/build/obj/default/x86_64-unknown-linux-gnu/src_core.o")
+      .is_file(),
+    "objects are target scoped"
+  );
+  assert!(
+    dir
+      .join(".conjure/build/x86_64-unknown-linux-gnu/state.kdl")
+      .is_file(),
+    "state is target scoped"
+  );
+
+  conjure(&dir, &["compile-commands"]);
+  let commands = fs::read_to_string(dir.join("compile_commands.json")).unwrap();
+  assert!(commands.contains("--target=x86_64-unknown-linux-gnu"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn two_targets_keep_separate_artifacts() {
+  if !have_clang() {
+    return;
+  }
+
+  let dir = tmp("cross_two_targets");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    cc clang
+    target "x86_64-unknown-linux-gnu"
+  }
+  profiles {
+    alt {
+      target "x86_64-pc-linux-gnu"
+    }
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+
+  conjure(&dir, &["build"]);
+  conjure(&dir, &["as", "alt", "build"]);
+
+  for (profile, target) in [
+    ("default", "x86_64-unknown-linux-gnu"),
+    ("alt", "x86_64-pc-linux-gnu"),
+  ] {
+    let lib = dir.join(format!("lib/{profile}/{target}"));
+    assert!(lib.join(shared("core")).is_file(), "{profile} artifact");
+    assert!(
+      dir
+        .join(format!(".conjure/build/{target}/state.kdl"))
+        .is_file(),
+      "{profile} state"
+    );
+  }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cross_test_needs_a_runner_or_no_run() {
+  if !have_clang() {
+    return;
+  }
+
+  let dir = tmp("cross_test_guard");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    cc clang
+    target "x86_64-unknown-linux-gnu"
+  }
+  tests {
+    unit {
+      src "src/test/unit.c"
+    }
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(
+    &dir.join("src/test/unit.c"),
+    "int main(void) { return 0; }\n",
+  );
+
+  let out = run(&dir, &["test"]);
+  assert!(
+    !out.status.success(),
+    "a cross test must not run on the host"
+  );
+  let text = combined(&out);
+  assert!(text.contains("cannot run on the host"), "{text}");
+  assert!(text.contains("--no-run"), "{text}");
+
+  conjure(&dir, &["test", "--no-run"]);
+}
+
+#[test]
+fn target_needs_an_explicit_cc() {
+  let dir = tmp("cross_needs_cc");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  compile {
+    target "aarch64-linux-gnu"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+
+  let out = run(&dir, &["build"]);
+  assert!(!out.status.success());
+  assert!(combined(&out).contains("needs an explicit `cc`"));
+}
+
+#[test]
+fn cc_target_must_agree_with_the_manifest() {
+  let dir = tmp("cross_cc_mismatch");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  compile {
+    cc "clang --target=aarch64-linux-gnu"
+    target "x86_64-unknown-linux-gnu"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+
+  let out = run(&dir, &["build"]);
+  assert!(!out.status.success());
+  assert!(combined(&out).contains("but `compile.target` is"));
+}
+
+#[test]
+fn tests_src_discovers_one_test_per_file() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("discover_tests");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(
+    &dir.join("src/tests/alpha.c"),
+    "#include <stdio.h>\nint main(void) { puts(\"alpha ran\"); return 0; }\n",
+  );
+  write(
+    &dir.join("src/tests/beta.c"),
+    "#include <stdio.h>\nint main(void) { puts(\"beta ran\"); return 0; }\n",
+  );
+
+  let out = conjure(&dir, &["test"]);
+  let text = combined(&out);
+  assert!(text.contains("test result: ok. 2 passed"), "{text}");
+
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert_eq!(row_lines(&stderr, "alpha"), 1);
+  assert_eq!(row_lines(&stderr, "beta"), 1);
+}
+
+#[test]
+fn tests_util_is_compiled_into_every_test() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("tests_util");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+    tests_util "src/test_utils"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(
+    &dir.join("src/test_utils/helper.c"),
+    "int helper(void) { return 42; }\n",
+  );
+  // No header and no include path: linking only succeeds if the util object is
+  // part of each test binary.
+  for name in ["alpha", "beta"] {
+    write(
+      &dir.join(format!("src/tests/{name}.c")),
+      "int helper(void);\nint main(void) { return helper() == 42 ? 0 : 1; }\n",
+    );
+  }
+
+  let out = conjure(&dir, &["test"]);
+  assert!(
+    combined(&out).contains("test result: ok. 2 passed"),
+    "{}",
+    combined(&out)
+  );
+}
+
+#[test]
+fn explicit_test_entries_beat_discovery() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("tests_override");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+    alpha {
+      src "src/alt/other.c"
+      expected_status 5
+    }
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(
+    &dir.join("src/tests/beta.c"),
+    "int main(void) { return 0; }\n",
+  );
+  // `alpha` keeps its explicit source; a discovered `src/tests/alpha.c`
+  // returning 0 would fail the expected status of 5.
+  write(
+    &dir.join("src/tests/alpha.c"),
+    "int main(void) { return 0; }\n",
+  );
+  write(
+    &dir.join("src/alt/other.c"),
+    "int main(void) { return 5; }\n",
+  );
+
+  let out = conjure(&dir, &["test"]);
+  assert!(
+    combined(&out).contains("test result: ok. 2 passed"),
+    "{}",
+    combined(&out)
+  );
 }
