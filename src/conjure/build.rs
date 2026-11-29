@@ -916,7 +916,7 @@ fn report(
   if failed.is_empty() {
     ui.println(
       Some(&StepStatus::Success),
-      format!("test result: ok. {passed} passed ({secs}s)"),
+      format!("test result: ok. {passed} passed ({secs})"),
     )?;
     overall.finish(&StepStatus::Success);
     return Ok(());
@@ -925,7 +925,7 @@ fn report(
   ui.println(
     Some(&StepStatus::Failure),
     format!(
-      "test result: FAILED. {passed} passed; {} failed ({secs}s)",
+      "test result: FAILED. {passed} passed; {} failed ({secs})",
       failed.len()
     ),
   )?;

@@ -1258,10 +1258,15 @@ EXPORT int core(void) { return 42; }
       .ends_with(" Building tests"),
     "header should resolve last:\n{err}"
   );
-  // Plain mode logs one line per compile step, so each source is named once and
-  // the progress ticks (which name the bar, not a file) do not inflate it.
+  // Plain mode logs one line per compile step, so each source is compiled and
+  // named once; the target header may name it as well.
   for src in ["core.c", "alpha.c", "beta.c"] {
-    assert_eq!(err.matches(src).count(), 1, "stderr:\n{err}");
+    let compiled = err
+      .lines()
+      .filter(|line| line.contains(" Compiling "))
+      .filter(|line| line.split(" (").next().unwrap_or(line).ends_with(src))
+      .count();
+    assert_eq!(compiled, 1, "stderr:\n{err}");
   }
   assert!(!err.contains("\x1b[?25"), "stderr:\n{err}");
 }
