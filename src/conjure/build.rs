@@ -713,13 +713,28 @@ fn test_argv(
 }
 
 /// The inherited environment plus the test's own `env` block.
-fn test_env(test: &Test) -> Vec<(OsString, OsString)> {
-  test
+fn test_env(test: &Test, lib_dir: Option<&Path>) -> Vec<(OsString, OsString)> {
+  let mut env: Vec<(OsString, OsString)> = test
     .env
     .iter()
     .flatten()
     .map(|(k, v)| (k.as_str().into(), v.as_str().into()))
-    .collect()
+    .collect();
+  // A test binary links the project's shared library from the output tree, and
+  // the Windows loader searches neither that directory nor the dependency
+  // output. Unix binaries carry the path in their own ELF headers.
+  if cfg!(windows)
+    && let Some(dir) = lib_dir
+    && !env.iter().any(|(k, _)| k.to_str() == Some("PATH"))
+  {
+    let mut path = dir.as_os_str().to_os_string();
+    if let Some(old) = std::env::var_os("PATH") {
+      path.push(";");
+      path.push(old);
+    }
+    env.push(("PATH".into(), path));
+  }
+  env
 }
 
 /// One selected test and the row that reports its progress. The project is
@@ -834,6 +849,7 @@ fn run_targets<'a>(
   artifacts: &[PathBuf],
   opts: &TestOpts,
   cwd: &Path,
+  lib_dir: Option<&Path>,
   compile: Option<&Compile>,
 ) -> Result<Vec<(&'a str, bool)>> {
   let pool = rayon::ThreadPoolBuilder::new()
@@ -851,7 +867,7 @@ fn run_targets<'a>(
         let (outcome, output) = run_ui.run_capture(
           cwd,
           &test_argv(target.test, artifact, cwd, compile),
-          &test_env(target.test),
+          &test_env(target.test, lib_dir),
           target.test.timeout.map(Duration::from_secs),
         );
 
@@ -1002,12 +1018,23 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
     return Ok(());
   }
 
+  // Where the project's shared library lands; the test binary loads it at run
+  // time, which only Windows needs help with.
+  let lib_dir = link::library_path(
+    &effective,
+    &cwd,
+    opts.profile.unwrap_or("default"),
+    link::output_scoped(&effective, &cwd, &cwd),
+  )
+  .parent()
+  .map(Path::to_path_buf);
   let results = run_targets(
     &ui,
     &targets,
     &artifacts,
     opts,
     &cwd,
+    lib_dir.as_deref(),
     effective.compile.as_ref(),
   )?;
   report(&ui, &overall, &results, started)

@@ -36,6 +36,39 @@ fn write(path: &Path, contents: &str) {
   fs::write(path, contents).unwrap();
 }
 
+/// The host arch spelled as an explicit GNU triple. A triple naming another
+/// arch would need cross binutils and a sysroot to link, so the scoping tests
+/// use the host arch, which is all they exercised on x86_64.
+fn gnu_triple() -> &'static str {
+  match std::env::consts::ARCH {
+    "aarch64" => "aarch64-unknown-linux-gnu",
+    "x86_64" => "x86_64-unknown-linux-gnu",
+    other => panic!("no GNU triple for {other}: add it to gnu_triple"),
+  }
+}
+
+/// The same arch under a second spelling, for the two-scope test.
+fn gnu_triple_alt() -> &'static str {
+  match std::env::consts::ARCH {
+    "aarch64" => "aarch64-pc-linux-gnu",
+    "x86_64" => "x86_64-pc-linux-gnu",
+    other => panic!("no GNU triple for {other}: add it to gnu_triple_alt"),
+  }
+}
+
+/// The parent library of a test fixture. MSVC exports only annotated symbols,
+/// so a DLL without one produces no import library for the test to link.
+fn exported_core() -> &'static str {
+  r#"
+#if defined(_MSC_VER)
+#define EXPORT __declspec(dllexport)
+#else
+#define EXPORT
+#endif
+EXPORT int core(void) { return 42; }
+"#
+}
+
 fn run(dir: &Path, args: &[&str]) -> Output {
   Command::new(CONJURE)
     .current_dir(dir)
@@ -748,6 +781,7 @@ libgreet.a: greet.o\n\
 greet.o: greet.c\n\
 \t$(CC) -c $< -o $@\n";
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cross_local_dep_builds_from_a_staged_copy() {
   if !have_cc() || !have_make() || !have_clang() {
@@ -763,7 +797,7 @@ fn cross_local_dep_builds_from_a_staged_copy() {
   let app = base.join("app");
   write(
     &app.join("conjure.kdl"),
-    r#"project {
+    &r#"project {
   name app
   language c
   type binary
@@ -782,7 +816,8 @@ fn cross_local_dep_builds_from_a_staged_copy() {
     }
   }
 }
-"#,
+"#
+    .replace("x86_64-unknown-linux-gnu", gnu_triple()),
   );
   write(
     &app.join("src/main.c"),
@@ -793,7 +828,7 @@ fn cross_local_dep_builds_from_a_staged_copy() {
   let host_cc = std::fs::read_to_string(mk.join("cc.txt")).unwrap();
 
   conjure(&app, &["build", "-p", "alt"]);
-  let staged = app.join(".conjure/deps/x86_64-unknown-linux-gnu/mk");
+  let staged = app.join(format!(".conjure/deps/{}/mk", gnu_triple()));
   assert!(staged.join("libgreet.a").is_file());
   let staged_cc = std::fs::read_to_string(staged.join("cc.txt")).unwrap();
   assert!(staged_cc.contains("clang"), "staged build ran {staged_cc}");
@@ -2211,7 +2246,7 @@ fn target_scopes_artifacts_and_driver_flags() {
   let dir = tmp("cross_scope");
   write(
     &dir.join("conjure.kdl"),
-    r#"project {
+    &r#"project {
   name core
   language c
   type library
@@ -2222,13 +2257,14 @@ fn target_scopes_artifacts_and_driver_flags() {
     target "x86_64-unknown-linux-gnu"
   }
 }
-"#,
+"#
+    .replace("x86_64-unknown-linux-gnu", gnu_triple()),
   );
   write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
 
   conjure(&dir, &["build"]);
 
-  let lib = dir.join("lib/default/x86_64-unknown-linux-gnu");
+  let lib = dir.join(format!("lib/default/{}", gnu_triple()));
   assert!(
     lib.join(shared("core")).is_file(),
     "artifact is target scoped"
@@ -2239,20 +2275,23 @@ fn target_scopes_artifacts_and_driver_flags() {
   );
   assert!(
     dir
-      .join(".conjure/build/obj/default/x86_64-unknown-linux-gnu/src_core.o")
+      .join(format!(
+        ".conjure/build/obj/default/{}/src_core.o",
+        gnu_triple()
+      ))
       .is_file(),
     "objects are target scoped"
   );
   assert!(
     dir
-      .join(".conjure/build/x86_64-unknown-linux-gnu/state.kdl")
+      .join(format!(".conjure/build/{}/state.kdl", gnu_triple()))
       .is_file(),
     "state is target scoped"
   );
 
   conjure(&dir, &["compile-commands"]);
   let commands = fs::read_to_string(dir.join("compile_commands.json")).unwrap();
-  assert!(commands.contains("--target=x86_64-unknown-linux-gnu"));
+  assert!(commands.contains(&format!("--target={}", gnu_triple())));
 }
 
 #[test]
@@ -2265,7 +2304,7 @@ fn two_targets_keep_separate_artifacts() {
   let dir = tmp("cross_two_targets");
   write(
     &dir.join("conjure.kdl"),
-    r#"project {
+    &r#"project {
   name core
   language c
   type library
@@ -2281,17 +2320,18 @@ fn two_targets_keep_separate_artifacts() {
     }
   }
 }
-"#,
+"#
+    .replace("x86_64-unknown-linux-gnu", gnu_triple())
+    .replace("x86_64-pc-linux-gnu", gnu_triple_alt()),
   );
   write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
 
   conjure(&dir, &["build"]);
   conjure(&dir, &["as", "alt", "build"]);
 
-  for (profile, target) in [
-    ("default", "x86_64-unknown-linux-gnu"),
-    ("alt", "x86_64-pc-linux-gnu"),
-  ] {
+  for (profile, target) in
+    [("default", gnu_triple()), ("alt", gnu_triple_alt())]
+  {
     let lib = dir.join(format!("lib/{profile}/{target}"));
     assert!(lib.join(shared("core")).is_file(), "{profile} artifact");
     assert!(
@@ -2313,7 +2353,7 @@ fn a_cross_test_needs_a_runner_or_no_run() {
   let dir = tmp("cross_test_guard");
   write(
     &dir.join("conjure.kdl"),
-    r#"project {
+    &r#"project {
   name core
   language c
   type library
@@ -2329,7 +2369,8 @@ fn a_cross_test_needs_a_runner_or_no_run() {
     }
   }
 }
-"#,
+"#
+    .replace("x86_64-unknown-linux-gnu", gnu_triple()),
   );
   write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
   write(
@@ -2417,7 +2458,7 @@ fn tests_src_discovers_one_test_per_file() {
 }
 "#,
   );
-  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(&dir.join("src/core.c"), exported_core());
   write(
     &dir.join("src/tests/alpha.c"),
     "#include <stdio.h>\nint main(void) { puts(\"alpha ran\"); return 0; }\n",
@@ -2460,7 +2501,7 @@ fn tests_util_is_compiled_into_every_test() {
 }
 "#,
   );
-  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(&dir.join("src/core.c"), exported_core());
   write(
     &dir.join("src/test_utils/helper.c"),
     "int helper(void) { return 42; }\n",
@@ -2509,7 +2550,7 @@ fn explicit_test_entries_beat_discovery() {
 }
 "#,
   );
-  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(&dir.join("src/core.c"), exported_core());
   write(
     &dir.join("src/tests/beta.c"),
     "int main(void) { return 0; }\n",
