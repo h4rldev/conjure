@@ -737,9 +737,9 @@ fn test_env(test: &Test, lib_dir: Option<&Path>) -> Vec<(OsString, OsString)> {
   env
 }
 
-/// One selected test and the row that reports its progress. The project is
-/// built from the test's own view of the manifest, so its `src`/`flags`/`env`
-/// are the test's.
+/// One selected test and the build phase's row. The run phase creates its own
+/// rows, so this one reports only compilation. The project is built from the
+/// test's own view of the manifest, so its `src`/`flags`/`env` are the test's.
 struct Target<'a> {
   name: &'a str,
   test: &'a Test,
@@ -840,53 +840,68 @@ fn build_targets(
   })
 }
 
+/// The run phase's view of one batch: the UI its rows nest under, the width
+/// they pad to, and the shared library directory and compile section a cross
+/// target's runner placeholders need. The caller owns the UI so the rows stay
+/// on screen for the run and go with it before the report.
+struct RunPhase<'a> {
+  ui: &'a Ui,
+  width: usize,
+  lib_dir: Option<&'a Path>,
+  compile: Option<&'a Compile>,
+}
+
 /// Run each built test, in a pool sized by `--test-threads`. One by default:
 /// C test binaries often share ports and files, so parallel runs are opt-in.
 /// Returns each test with whether it missed its expected status.
 fn run_targets<'a>(
-  ui: &Ui,
+  phase: &RunPhase<'_>,
   targets: &[Target<'a>],
   artifacts: &[PathBuf],
   opts: &TestOpts,
   cwd: &Path,
-  lib_dir: Option<&Path>,
-  compile: Option<&Compile>,
 ) -> Result<Vec<(&'a str, bool)>> {
   let pool = rayon::ThreadPoolBuilder::new()
     .num_threads(opts.test_threads.max(1))
     .build()
     .into_diagnostic()?;
 
+  // Created in order, like the build rows, so the list does not reshuffle when
+  // the pool starts.
+  let rows: Vec<TestRow> = targets
+    .iter()
+    .map(|target| phase.ui.test_row(target.name, phase.width))
+    .collect();
+
   let results = pool.install(|| {
     targets
       .par_iter()
       .zip(artifacts.par_iter())
-      .map(|(target, artifact)| {
-        let run_ui = ui.child(&target.row);
-        target.row.state("running");
+      .zip(rows.par_iter())
+      .map(|((target, artifact), row)| {
+        let run_ui = phase.ui.child(row);
+        row.state("running");
         let (outcome, output) = run_ui.run_capture(
           cwd,
-          &test_argv(target.test, artifact, cwd, compile),
-          &test_env(target.test, lib_dir),
+          &test_argv(target.test, artifact, cwd, phase.compile),
+          &test_env(target.test, phase.lib_dir),
           target.test.timeout.map(Duration::from_secs),
         );
 
         let failed = !outcome.success(target.test.expected_status.unwrap_or(0));
-        let status = if failed {
-          StepStatus::Failure
-        } else {
-          StepStatus::Success
-        };
-        target.row.finish(&status);
+        row.state(if failed { "failed" } else { "done" });
 
         if failed {
-          // The row carries the name, so the reason and the test's own output
-          // sit under it, tagged by the same UI.
+          // The row carries the name, so the reason sits under it, tagged by
+          // the same UI.
           let _ = run_ui.println(Some(&StepStatus::Info), outcome.describe());
-          for line in output.lines() {
-            let _ = run_ui.println(None, line.to_string());
-          }
         }
+        // The test's own output is the test's, pass or fail; the tag says which
+        // one produced it when runs overlap.
+        for line in output.lines() {
+          let _ = run_ui.println(None, line.to_string());
+        }
+
         (target.name, failed)
       })
       .collect::<Vec<_>>()
@@ -894,11 +909,13 @@ fn run_targets<'a>(
   Ok(results)
 }
 
-/// The summary line, then the recap when something failed. `started` is the
-/// moment the header appeared, so the time covers the build and the run.
+/// The summary line, then the recap when something failed. `header` is the run
+/// group: it is resolved first, so the summary and recap are plain lines after
+/// the group rather than rows inside it. `started` is the moment the build
+/// began, so the time covers the build and the run.
 fn report(
   ui: &Ui,
-  overall: &TestRow,
+  header: &TestRow,
   results: &[(&str, bool)],
   started: Instant,
 ) -> Result<()> {
@@ -914,14 +931,15 @@ fn report(
   let secs = ui::elapsed(ui.style(), started.elapsed());
 
   if failed.is_empty() {
+    header.done(&StepStatus::Success);
     ui.println(
       Some(&StepStatus::Success),
       format!("test result: ok. {passed} passed ({secs})"),
     )?;
-    overall.finish(&StepStatus::Success);
     return Ok(());
   }
 
+  header.done(&StepStatus::Failure);
   ui.println(
     Some(&StepStatus::Failure),
     format!(
@@ -932,7 +950,6 @@ fn report(
 
   // Its own line: a name on the summary would read as a second row.
   ui.println(None, format!("failed: {}", failed.join(", ")))?;
-  overall.finish(&StepStatus::Failure);
   Err(miette::miette!("{} test(s) failed", failed.len()))
 }
 
@@ -941,11 +958,15 @@ fn report(
 /// A build failure aborts before anything runs; afterwards the exit status is
 /// an error only when some test missed its expected status.
 pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
+  let cwd = std::env::current_dir().into_diagnostic()?;
   let resolved = opts.profile.and_then(|name| project.profile(name));
-  let effective = project.with_profile(resolved.map(|(_, p)| p));
+  let mut effective = project.with_profile(resolved.map(|(_, p)| p));
+
+  // Discovery is a manifest-load step on the base project, but `tests` merges
+  // through profiles: a profile can add `tests_src` that was never discovered.
+  compile::discover_tests(&mut effective, &cwd)?;
   let selected = select_tests(&effective, opts)?;
 
-  let cwd = std::env::current_dir().into_diagnostic()?;
   let ui = Ui::new(style);
   let overall = ui.test_row("Building tests", 0);
   let started = Instant::now();
@@ -958,6 +979,7 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
     .map(|(name, _)| name.len())
     .max()
     .unwrap_or(0);
+  let build_ui = ui.under(&overall);
   let targets: Vec<Target> = selected
     .iter()
     .map(|&(name, test)| {
@@ -966,7 +988,7 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
         name: name.as_str(),
         test,
         project,
-        row: ui.test_row(name, width),
+        row: build_ui.test_row(name, width),
       })
     })
     .collect::<Result<_>>()?;
@@ -1010,11 +1032,13 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
   let artifacts = build_targets(&ui, &overall, &targets, &deps, opts, &cwd)
     .inspect_err(|_| overall.finish(&StepStatus::Failure))?;
 
+  // The build group is transient: its rows leave with `build_ui` and the header
+  // clears, so the run starts on a clean live region instead of stacking under
+  // a finished build.
+  drop(build_ui);
+  overall.done(&StepStatus::Success);
+
   if !opts.run {
-    for target in &targets {
-      target.row.finish(&StepStatus::Success);
-    }
-    overall.finish(&StepStatus::Success);
     return Ok(());
   }
 
@@ -1028,16 +1052,21 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
   )
   .parent()
   .map(Path::to_path_buf);
-  let results = run_targets(
-    &ui,
-    &targets,
-    &artifacts,
-    opts,
-    &cwd,
-    lib_dir.as_deref(),
-    effective.compile.as_ref(),
-  )?;
-  report(&ui, &overall, &results, started)
+
+  let running = ui.test_row("Running tests", 0);
+  let run_ui = ui.under(&running);
+  let phase = RunPhase {
+    ui: &run_ui,
+    width,
+    lib_dir: lib_dir.as_deref(),
+    compile: effective.compile.as_ref(),
+  };
+
+  let results = run_targets(&phase, &targets, &artifacts, opts, &cwd)?;
+  // The run group is transient too: dropping it removes the rows, and `report`
+  // clears the header before printing the summary.
+  drop(run_ui);
+  report(&ui, &running, &results, started)
 }
 
 #[cfg(test)]

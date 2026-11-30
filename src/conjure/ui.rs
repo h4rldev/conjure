@@ -103,8 +103,9 @@ impl TestRow {
   pub fn state(&self, state: &str) {
     let state = match state {
       _ if self.style.plain => state.to_string(),
-      "built" => state.green().to_string(),
+      "built" | "done" => state.green().to_string(),
       "queued" | "building" | "running" => state.dimmed().to_string(),
+      "failed" => state.red().to_string(),
       other => other.to_string(),
     };
     self.pb.set_message(format!(
@@ -136,6 +137,23 @@ impl TestRow {
     } else {
       eprintln!("{line}");
     }
+  }
+
+  /// Resolve a transient row: cleared on a terminal, printed in plain mode
+  /// where nothing is ever redrawn.
+  pub fn done(&self, status: &StepStatus) {
+    if !self.style.plain {
+      self.pb.finish_and_clear();
+      return;
+    }
+
+    let name = format!("{}{}", self.indent, self.name);
+    let line = mark(
+      self.style,
+      Some(status),
+      &format!("{name} ({})", elapsed(self.style, self.pb.elapsed())),
+    );
+    eprintln!("{line}");
   }
 }
 
@@ -735,8 +753,13 @@ impl Ui {
     row
   }
 
+  /// A UI whose bars nest under `row`, without the label [`Ui::child`] adds.
+  pub fn under(&self, row: &TestRow) -> Ui {
+    self.below(&row.pb)
+  }
+
   pub fn child(&self, row: &TestRow) -> Ui {
-    let mut ui = self.below(&row.pb);
+    let mut ui = self.under(row);
     ui.label = Some(row.name.clone());
     ui
   }

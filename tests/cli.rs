@@ -1245,19 +1245,26 @@ EXPORT int core(void) { return 42; }
   let out = conjure(&dir, &["test"]);
   let err = String::from_utf8_lossy(&out.stderr);
 
+  let position = |needle: &str| {
+    err
+      .lines()
+      .position(|line| {
+        line.split(" (").next().unwrap_or(line).ends_with(needle)
+      })
+      .unwrap_or_else(|| panic!("no line ending with `{needle}`:\n{err}"))
+  };
+  let build_header = position("Building tests");
+  let run_header = position("Running tests");
+  let summary = position("test result: ok. 2 passed");
+
+  assert!(build_header < run_header, "build header before run:\n{err}");
+  assert!(run_header < summary, "summary after the run header:\n{err}");
   for name in ["alpha", "beta"] {
-    assert_eq!(row_lines(&err, name), 1, "stderr:\n{err}");
+    // Phase rows are live-only: plain mode has the headers and summary, not
+    // copies of each row.
+    assert_eq!(row_lines(&err, name), 0, "stderr:\n{err}");
   }
 
-  let last = err.lines().last().unwrap_or_default();
-  assert!(
-    last
-      .split(" (")
-      .next()
-      .unwrap_or(last)
-      .ends_with(" Building tests"),
-    "header should resolve last:\n{err}"
-  );
   // Plain mode logs one line per compile step, so each source is compiled and
   // named once; the target header may name it as well.
   for src in ["core.c", "alpha.c", "beta.c"] {
@@ -2095,9 +2102,10 @@ fn test_reports_pass_fail_and_failing_output() {
   );
   assert!(stderr.contains("failed: fail"), "{stderr}");
   assert!(stderr.contains("failing output"), "{stderr}");
-  assert!(!stderr.contains("passing output"), "{stderr}");
-  assert_eq!(row_lines(&stderr, "pass"), 1);
-  assert_eq!(row_lines(&stderr, "fail"), 1);
+  assert!(stderr.contains("passing output"), "{stderr}");
+  // Phase rows are live-only, so plain mode carries no row lines.
+  assert_eq!(row_lines(&stderr, "pass"), 0);
+  assert_eq!(row_lines(&stderr, "fail"), 0);
 }
 
 #[test]
@@ -2117,6 +2125,7 @@ fn no_run_builds_without_running() {
 
   assert!(!text.contains("executed"), "{text}");
   assert!(!text.contains("test result:"), "{text}");
+  assert!(!text.contains("Running tests"), "{text}");
   assert!(dir.join("bin/unit/default").join(exe("unit")).is_file());
 }
 
@@ -2478,8 +2487,9 @@ fn tests_src_discovers_one_test_per_file() {
   assert!(text.contains("test result: ok. 2 passed"), "{text}");
 
   let stderr = String::from_utf8_lossy(&out.stderr);
-  assert_eq!(row_lines(&stderr, "alpha"), 1);
-  assert_eq!(row_lines(&stderr, "beta"), 1);
+  // Phase rows are live-only, so plain mode carries no row lines.
+  assert_eq!(row_lines(&stderr, "alpha"), 0);
+  assert_eq!(row_lines(&stderr, "beta"), 0);
 }
 
 #[test]
@@ -2525,6 +2535,55 @@ fn tests_util_is_compiled_into_every_test() {
     combined(&out).contains("test result: ok. 2 passed"),
     "{}",
     combined(&out)
+  );
+}
+
+#[test]
+fn profile_tests_src_is_discovered() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("profile_tests_src");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  profiles {
+    dev {
+      tests {
+        tests_src "src/tests"
+      }
+    }
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), exported_core());
+  write(
+    &dir.join("src/tests/alpha.c"),
+    "int main(void) { return 0; }\n",
+  );
+
+  let out = conjure(&dir, &["test", "-p", "dev"]);
+  assert!(
+    combined(&out).contains("test result: ok. 1 passed"),
+    "{}",
+    combined(&out)
+  );
+  assert!(
+    dir
+      .join("bin")
+      .join("alpha")
+      .join("dev")
+      .join(exe("alpha"))
+      .is_file()
   );
 }
 

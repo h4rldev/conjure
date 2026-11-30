@@ -1,3 +1,30 @@
+# v0.6.1
+
+Highlights since 0.6.0.
+
+### Test output is split by phase
+
+`conjure test` now reports the build and the run as separate groups, so a log
+can no longer read as if tests ran while targets were still compiling. On a
+terminal each group exists only while its phase runs: the build header and its
+rows are cleared before `Running tests` opens, and the run group is cleared
+before the summary. Piped or redirected logs keep one line per group and no row
+copies, and `test result: ...` plus the `failed:` recap print after the run
+group.
+
+### Passing tests show their output
+
+A test's captured stdout and stderr now prints whether it passes or fails,
+tagged `target: line`, instead of appearing only on failure. A failing test
+still gets its exit status or signal above that output.
+
+### Fixes
+
+- `tests_src` declared in a profile is now discovered. Discovery ran before the
+  profile was folded in, so a profile that added `tests_src` built no tests.
+- The Nix package lists libgit2 as a build dependency, so the flake build no
+  longer relies on it arriving transitively.
+
 # v0.6.0
 
 Highlights since 0.5.0.
