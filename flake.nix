@@ -32,7 +32,7 @@
         inherit buildType;
 
         nativeBuildInputs = [pkgs.pkg-config];
-        buildInputs = [pkgs.openssl];
+        buildInputs = [pkgs.openssl pkgs.libgit2];
 
         meta = {
           mainProgram = "conjure";
