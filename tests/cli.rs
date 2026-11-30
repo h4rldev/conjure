@@ -1308,7 +1308,7 @@ fn test_ui_marks_only_the_broken_target() {
   );
   write(
     &dir.join("src").join("test").join("beta.c"),
-    "int main(void) { return ; }\n",
+    "#error broken target\n",
   );
 
   let out = run(&dir, &["test"]);
