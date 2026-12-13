@@ -2637,3 +2637,130 @@ fn explicit_test_entries_beat_discovery() {
     combined(&out)
   );
 }
+
+#[test]
+fn tests_src_discovers_directories_as_tests() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("tests_dirs");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), exported_core());
+  // Each directory is one test, and `part.c` is not a test of its own.
+  for name in ["01", "02"] {
+    write(
+      &dir.join(format!("src/tests/{name}/part.c")),
+      "int part(void) { return 42; }\n",
+    );
+    write(
+      &dir.join(format!("src/tests/{name}/main.c")),
+      "int part(void);\nint main(void) { return part() == 42 ? 0 : 1; }\n",
+    );
+  }
+
+  let out = conjure(&dir, &["test"]);
+  assert!(
+    combined(&out).contains("test result: ok. 2 passed"),
+    "{}",
+    combined(&out)
+  );
+}
+
+#[test]
+fn tests_ignore_skips_discovered_paths() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("tests_ignore");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+    tests_ignore "src/tests/failing.c" "src/tests/support"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), exported_core());
+  write(
+    &dir.join("src/tests/keep.c"),
+    "int main(void) { return 0; }\n",
+  );
+  // Discovered, either of these would fail the run.
+  write(
+    &dir.join("src/tests/failing.c"),
+    "int main(void) { return 1; }\n",
+  );
+  write(
+    &dir.join("src/tests/support/main.c"),
+    "int main(void) { return 1; }\n",
+  );
+
+  let out = conjure(&dir, &["test"]);
+  assert!(
+    combined(&out).contains("test result: ok. 1 passed"),
+    "{}",
+    combined(&out)
+  );
+}
+
+#[test]
+fn binary_project_tests_need_no_library() {
+  if !have_cc() {
+    return;
+  }
+
+  let dir = tmp("tests_binary");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name app
+  language c
+  type binary
+  compile {
+    standard c11
+  }
+  tests {
+    tests_src "src/tests"
+  }
+}
+"#,
+  );
+  write(&dir.join("src/main.c"), "int main(void) { return 0; }\n");
+  write(
+    &dir.join("src/tests/one.c"),
+    "int main(void) { return 0; }\n",
+  );
+
+  let out = conjure(&dir, &["test"]);
+  assert!(
+    combined(&out).contains("test result: ok. 1 passed"),
+    "{}",
+    combined(&out)
+  );
+}

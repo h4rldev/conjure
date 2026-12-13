@@ -129,14 +129,15 @@ See [example/](example/) for a more complete example.
 ### Tests
 
 Declare test binaries under `tests`, at the top level or inside a profile.
-Each one compiles to a binary that links the project's library, so the project
-must be `type library` under the selected profile. `conjure test` builds and
-runs them; `--no-run` stops after building.
+`conjure test` builds and runs them; `--no-run` stops after building. A
+`type library` project's tests link its library. A binary project's tests
+compile from their own sources, so no library and no test stub are needed.
 
 ```kdl
 tests {
-  tests_src "src/tests"        // discover one test per source file
-  tests_util "src/test_utils"  // compiled into every test, never a test
+  tests_src "src/tests"             // one test per source file or directory
+  tests_util "src/test_utils"       // compiled into every test, never a test
+  tests_ignore "src/tests/support"  // skipped by discovery
 
   unit { src "src/test/unit.c" }
 }
@@ -150,10 +151,12 @@ profiles {
 }
 ```
 
-A discovered test is named after its file stem. An explicit entry with the same
-name wins, so `tests_src` can carry the bulk and single entries the details.
-Test and util sources are excluded from the project's own build, and
-`conjure compile-commands` emits entries for them.
+Under `tests_src`, a direct source file is one test named after its stem, and a
+directory is one test named after the directory with every source below it
+compiled into that test, so `src/tests/01/main.c` is test `01`. An explicit
+entry with the same name wins, so `tests_src` can carry the bulk and single
+entries the details. Test and util sources are excluded from the project's own
+build, and `conjure compile-commands` emits entries for them.
 
 Each target can set its own `c_flags`, `ld_flags`, and `include`, merged over
 the project's for that target only.

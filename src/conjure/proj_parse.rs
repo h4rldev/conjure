@@ -418,12 +418,16 @@ pub struct Test {
 /// them with the same block it uses to add a test.
 #[derive(Deserialize, Clone, Default, Serialize, Debug)]
 pub struct Tests {
-  /// Directory (or files) whose sources become tests, one per file stem.
+  /// Directories (or files) whose entries become tests: a file by its stem, a
+  /// directory by its name with every source below it.
   #[serde(default, rename = "tests_src")]
   pub src: Option<Flags>,
   /// Sources compiled into every test but never tests themselves.
   #[serde(default, rename = "tests_util")]
   pub util: Option<Flags>,
+  /// Paths under `tests_src` that discovery skips.
+  #[serde(default, rename = "tests_ignore")]
+  pub ignore: Option<Flags>,
   #[serde(flatten)]
   pub named: HashMap<String, Test>,
 }
@@ -441,6 +445,7 @@ impl Tests {
         Some(Tests {
           src: over.src.clone().or_else(|| base.src.clone()),
           util: over.util.clone().or_else(|| base.util.clone()),
+          ignore: over.ignore.clone().or_else(|| base.ignore.clone()),
           named,
         })
       }
@@ -871,11 +876,13 @@ where
 ///   }
 ///
 ///   tests {
-///     tests_src: [string] (dirs or files discovered as tests, one per file stem)
+///     tests_src: [string] (one test per direct source file, or per directory
+///       with every source below it; named by the file stem or directory name)
 ///     tests_util: [string] (sources compiled into every test, never run themselves)
+///     tests_ignore: [string] (paths under tests_src that discovery skips)
 ///     name {
-///       src: [string] (source roots for this test binary; the project must be
-///       `type library` since the test links it)
+///       src: [string] (source roots for this test binary; a `type library`
+///       project links it, a binary project compiles the test on its own)
 ///       include: [string] (extra include dirs for this test, each becomes -I<dir>)
 ///       c_flags: [string] (c_flags to apply to the test binary)
 ///       ld_flags: [string] (ld_flags to apply to the test binary)
@@ -895,7 +902,7 @@ where
 ///       sysroot, export_all, pkg_config: scalar overrides
 ///       c_flags, ld_flags, src, include: [string] (preface with replace to replace the base)
 ///       generate_pc, output: blocks merged field by field
-///       tests: tests_src/tests_util replace, named entries merge
+///       tests: tests_src/tests_util/tests_ignore replace, named entries merge
 ///       dependencies: same shape as the top-level dependencies, merged by name
 ///     }
 ///   }

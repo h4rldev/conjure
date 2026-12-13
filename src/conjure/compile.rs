@@ -15,7 +15,7 @@ use super::{
   build,
   deps::dep_include_dirs,
   diag::{ReadDir, WritePath},
-  proj_parse::{Flags, Language, Project},
+  proj_parse::{Flags, Language, Project, Tests},
   toolchain,
   ui::{StepStatus, Ui, tick},
 };
@@ -118,11 +118,32 @@ pub fn test_source_roots(project: &Project, root: &Path) -> Vec<PathBuf> {
   roots
 }
 
-/// Name a test after every source under `tests_src`, one per file stem.
+/// Add `path` as a test named by its file stem, or by its directory name.
+fn add_test(tests: &mut Tests, path: &Path, dir: &Path, skip: &[PathBuf]) {
+  if skip.iter().any(|root| path.starts_with(root)) {
+    return;
+  }
+  let name = if path.is_dir() {
+    path.file_name()
+  } else {
+    path.file_stem()
+  };
+  let Some(name) = name.and_then(|s| s.to_str()) else {
+    return;
+  };
+  let entry = tests.named.entry(name.to_string()).or_default();
+  if entry.src.is_none() {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    entry.src = Some(Flags::Replace(vec![rel.to_string_lossy().into()]));
+  }
+}
+
+/// Name a test after each entry under `tests_src`: a source file by its stem, a
+/// directory by its name with every source below it in that one test.
 ///
-/// Runs at load so the parent build can tell test sources from library
-/// sources. Explicit entries win, and sources under `tests_util` are shared
-/// helpers rather than tests.
+/// Runs at load so the parent build can tell test sources from library sources.
+/// Explicit entries win, and paths under `tests_util` or `tests_ignore` are
+/// shared helpers or support trees rather than tests.
 pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
   let exts = match project.language {
     Language::C => C_SRCS,
@@ -135,26 +156,35 @@ pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
     return Ok(());
   };
   let roots = src.list();
-  let util: Vec<PathBuf> = tests
-    .util
-    .as_ref()
-    .map(Flags::list)
-    .unwrap_or_default()
-    .iter()
-    .map(|util| dir.join(util))
+  let skip: Vec<PathBuf> = [tests.util.as_ref(), tests.ignore.as_ref()]
+    .into_iter()
+    .flatten()
+    .flat_map(|flags| flags.list())
+    .map(|p| dir.join(p))
     .collect();
 
-  for path in collect_sources(dir, &roots, exts)? {
-    if util.iter().any(|root| path.starts_with(root)) {
+  for root in &roots {
+    let root = dir.join(root);
+    if root.is_file() {
+      add_test(tests, &root, dir, &skip);
       continue;
     }
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-      continue;
-    };
-    let rel = path.strip_prefix(dir).unwrap_or(&path);
-    let entry = tests.named.entry(stem.to_string()).or_default();
-    if entry.src.is_none() {
-      entry.src = Some(Flags::Replace(vec![rel.to_string_lossy().into()]));
+    let mut entries = fs::read_dir(&root)
+      .map_err(|source| ReadDir {
+        path: root.clone(),
+        source,
+      })?
+      .map(|entry| entry.map(|e| e.path()).into_diagnostic())
+      .collect::<Result<Vec<PathBuf>>>()?;
+    entries.sort();
+    for path in entries {
+      if path.is_dir()
+        || path
+          .extension()
+          .is_some_and(|e| exts.contains(&e.to_str().unwrap_or_default()))
+      {
+        add_test(tests, &path, dir, &skip);
+      }
     }
   }
   Ok(())
@@ -379,7 +409,7 @@ pub fn compile_commands(
       tests.sort_by(|a, b| a.0.cmp(b.0));
       for (test_name, test) in tests {
         let test_proj =
-          build::test_project(&proj, test_name, test, profile, util)?;
+          build::test_project(&effective, test_name, test, profile, util)?;
         let test_resolved = profile.and_then(|n| test_proj.profile(n));
         let test_out = test_resolved.map_or("default", |(n, _)| n);
         let test_eff = test_proj.with_profile(test_resolved.map(|(_, p)| p));

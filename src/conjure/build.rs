@@ -547,14 +547,19 @@ pub fn test_project(
     merge_flags(compile.ld_flags.as_ref(), test.ld_flags.as_ref());
 
   let mut dependencies = parent.dependencies.clone().unwrap_or_default();
-  dependencies.insert(
-    parent.name.clone(),
-    Dependency {
-      local: Some(".".into()),
-      build: Some(BuildSystem::Conjure(None)),
-      ..Default::default()
-    },
-  );
+
+  // A test links a library parent; a binary parent has nothing to link, so the
+  // test stands alone and the parent is not built for it.
+  if parent.is_library() {
+    dependencies.insert(
+      parent.name.clone(),
+      Dependency {
+        local: Some(".".into()),
+        build: Some(BuildSystem::Conjure(None)),
+        ..Default::default()
+      },
+    );
+  }
 
   let profiles = parent.profiles.as_ref().map(|profiles| {
     let mut profiles = profiles.clone();
@@ -748,7 +753,7 @@ struct Target<'a> {
 }
 
 /// The tests `opts` selects, sorted by name. Empty `names` means all; `skip`
-/// always removes. The library check lives here because every test links it.
+/// always removes.
 fn select_tests<'a>(
   effective: &'a Project,
   opts: &TestOpts,
@@ -759,12 +764,6 @@ fn select_tests<'a>(
     .filter(|t| !t.is_empty())
     .ok_or_else(|| miette::miette!("No `tests` in conjure.kdl"))?;
 
-  miette::ensure!(
-    effective.is_library(),
-    help = "Tests link the project's library, so the selected profile must be `type library`",
-    "`{}` is not a library under this profile",
-    effective.name
-  );
   for want in opts.names {
     miette::ensure!(tests.contains_key(want), "test `{want}` not found");
   }
@@ -983,7 +982,7 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
   let targets: Vec<Target> = selected
     .iter()
     .map(|&(name, test)| {
-      let project = test_project(project, name, test, opts.profile, util)?;
+      let project = test_project(&effective, name, test, opts.profile, util)?;
       Ok(Target {
         name: name.as_str(),
         test,
@@ -1043,15 +1042,19 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
   }
 
   // Where the project's shared library lands; the test binary loads it at run
-  // time, which only Windows needs help with.
-  let lib_dir = link::library_path(
-    &effective,
-    &cwd,
-    opts.profile.unwrap_or("default"),
-    link::output_scoped(&effective, &cwd, &cwd),
-  )
-  .parent()
-  .map(Path::to_path_buf);
+  // time, which only Windows needs help with. A binary project has none.
+  let lib_dir = if effective.is_library() {
+    link::library_path(
+      &effective,
+      &cwd,
+      opts.profile.unwrap_or("default"),
+      link::output_scoped(&effective, &cwd, &cwd),
+    )
+    .parent()
+    .map(Path::to_path_buf)
+  } else {
+    None
+  };
 
   let running = ui.test_row("Running tests", 0);
   let run_ui = ui.under(&running);

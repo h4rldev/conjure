@@ -1,3 +1,20 @@
+# v0.6.2
+
+Highlights since 0.6.1.
+
+### Tests without a stub library
+
+A `type binary` project can declare tests now. Its test targets compile from
+their own sources and no longer need a library or a placeholder translation
+unit; a `type library` project still links its library into each test.
+
+### Directory tests and ignored paths
+
+Under `tests_src`, a directory is now one test named after the directory, with
+every source below it compiled into that test (`src/tests/01/main.c` is test
+`01`); a direct source file is still one test named by its stem. `tests_ignore`
+skips paths that discovery would otherwise turn into tests.
+
 # v0.6.1
 
 Highlights since 0.6.0.

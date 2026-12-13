@@ -745,6 +745,12 @@ impl Driver for Microsoft {
     argv.extend(job.libs.iter().filter_map(|p| p.to_str().map(String::from)));
     argv.extend(job.extra_libs.iter().cloned());
     argv.push(format!("/Fe:{}", job.out));
+    let (driver_flags, linker_flags): (Vec<String>, Vec<String>) = job
+      .flags
+      .iter()
+      .cloned()
+      .partition(|f| self.is_driver_flag(f));
+    argv.extend(driver_flags);
     let implib = job.shared.then(|| {
       Path::new(job.out)
         .with_extension("lib")
@@ -756,22 +762,25 @@ impl Driver for Microsoft {
       if let Some(implib) = implib {
         argv.push(format!("/IMPLIB:{implib}"));
       }
-      argv.extend(job.flags.iter().cloned());
+      argv.extend(linker_flags);
     }
 
     argv
   }
 
-  fn is_driver_flag(&self, _f: &str) -> bool {
-    false // no raw default; flags are cl/link.exe syntax already
+  /// `cl` driver switches, which must precede `/link`; anything else is
+  /// `link.exe` syntax. Grows only when a real profile needs it.
+  fn is_driver_flag(&self, f: &str) -> bool {
+    const DRIVER_FLAGS: [&str; 4] = ["/fsanitize", "/favor", "/analyze", "/GL"];
+    DRIVER_FLAGS.iter().any(|p| f.starts_with(p))
   }
 
   fn translate_flag(&self, _f: &str) -> Option<Vec<String>> {
     None
   }
 
-  fn needs_driver(&self, _f: &str) -> bool {
-    false
+  fn needs_driver(&self, f: &str) -> bool {
+    self.is_driver_flag(f)
   }
 
   fn probe_closure(
@@ -1471,6 +1480,40 @@ gcc version 15.3.0\n\
     assert_eq!(raw[0], "cl");
     assert!(raw.contains(&"/DLL".to_string()));
     assert!(raw.contains(&"/OUT:prog.exe".to_string()));
+  }
+
+  #[test]
+  fn msvc_driver_flags_precede_link() {
+    let prefix = vec!["cl".to_string()];
+    let objects = vec![PathBuf::from("a.obj")];
+    let libs = vec![PathBuf::from("x.lib")];
+    let extra: Vec<String> = vec![];
+    let flags = vec!["/DEBUG".to_string(), "/fsanitize=address".to_string()];
+    let tc = ms(Arch::X86_64);
+
+    let job = LinkJob {
+      shared: false,
+      static_flag: None,
+      prefix: &prefix,
+      objects: &objects,
+      libs: &libs,
+      extra_libs: &extra,
+      flags: &flags,
+      out: "prog.exe",
+    };
+    let argv = tc.driver_link_args(&job);
+    let index = |want: &str| argv.iter().position(|a| a == want).unwrap();
+    assert!(index("/fsanitize=address") < index("/link"));
+    assert!(index("/link") < index("/DEBUG"));
+    assert!(tc.needs_driver("/fsanitize=address"));
+    assert!(!tc.needs_driver("/DEBUG"));
+
+    let driver_only = vec!["/fsanitize=address".to_string()];
+    let argv = tc.driver_link_args(&LinkJob {
+      flags: &driver_only,
+      ..job
+    });
+    assert!(argv.contains(&"/link".to_string()));
   }
 
   #[test]
