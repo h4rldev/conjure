@@ -31,8 +31,18 @@
         cargoLock.lockFile = ./Cargo.lock;
         inherit buildType;
 
-        nativeBuildInputs = [pkgs.pkg-config];
-        buildInputs = [pkgs.openssl pkgs.libgit2];
+        nativeBuildInputs = [pkgs.pkg-config pkgs.clang pkgs.git];
+        buildInputs = [pkgs.openssl pkgs.libgit2 pkgs.zlib];
+
+        doCheck = true;
+        # The git-dependency tests make real commits; the sandbox has no
+        # global git identity.
+        preCheck = ''
+          export GIT_AUTHOR_NAME=conjure
+          export GIT_AUTHOR_EMAIL=conjure@localhost
+          export GIT_COMMITTER_NAME=conjure
+          export GIT_COMMITTER_EMAIL=conjure@localhost
+        '';
 
         meta = {
           mainProgram = "conjure";
