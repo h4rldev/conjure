@@ -140,6 +140,12 @@ fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
   out
 }
 
+/// Render a filesystem path for a `.pc` file. pkg-config treats `\` as an
+/// escape, so even Windows paths are written with forward slashes.
+fn pc_path(path: &Path) -> String {
+  path.to_string_lossy().replace('\\', "/")
+}
+
 /// Write the library's pkg-config file under `<libdir>/pkgconfig/`, anchored to
 /// `${pcfiledir}` so the tree stays valid when moved.
 fn write_pkg_config(
@@ -159,7 +165,10 @@ fn write_pkg_config(
     .unwrap_or("lib");
 
   let (prefix, libdir_line) = match pc.and_then(|o| o.prefix.clone()) {
-    Some(prefix) => (prefix, format!("libdir=${{prefix}}/{output_lib}")),
+    Some(prefix) => (
+      pc_path(Path::new(&prefix)),
+      format!("libdir=${{prefix}}/{}", pc_path(Path::new(output_lib))),
+    ),
     None => {
       let depth = pc_dir
         .strip_prefix(root)
@@ -169,8 +178,8 @@ fn write_pkg_config(
       let prefix = format!("${{pcfiledir}}/{}", "../".repeat(depth));
       let prefix = prefix.trim_end_matches('/').to_string();
       let line = match libdir.strip_prefix(root) {
-        Ok(rel) => format!("libdir=${{prefix}}/{}", rel.display()),
-        Err(_) => format!("libdir={}", libdir.display()),
+        Ok(rel) => format!("libdir=${{prefix}}/{}", pc_path(rel)),
+        Err(_) => format!("libdir={}", pc_path(libdir)),
       };
 
       (prefix, line)
@@ -212,9 +221,9 @@ fn write_pkg_config(
     .map(|inc| {
       let p = Path::new(inc);
       match p.strip_prefix(root) {
-        Ok(rel) => format!("-I${{prefix}}/{}", rel.display()),
-        Err(_) if p.is_absolute() => format!("-I{}", p.display()),
-        Err(_) => format!("-I${{prefix}}/{inc}"),
+        Ok(rel) => format!("-I${{prefix}}/{}", pc_path(rel)),
+        Err(_) if p.is_absolute() => format!("-I{}", pc_path(p)),
+        Err(_) => format!("-I${{prefix}}/{}", pc_path(p)),
       }
     })
     .collect();
@@ -301,7 +310,7 @@ fn write_pkg_config(
       .cloned(),
   );
 
-  private.extend(inputs.libs.iter().map(|p| p.display().to_string()));
+  private.extend(inputs.libs.iter().map(|p| pc_path(p)));
   if let Some(extra) = pc.and_then(|o| o.libs_private.as_ref()) {
     private.extend(extra.iter().cloned());
   }
