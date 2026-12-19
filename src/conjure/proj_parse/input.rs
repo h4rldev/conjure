@@ -57,6 +57,7 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
             out.push('*');
             i += 2;
           }
+
           ('*', Some('/')) => {
             depth -= 1;
             out.push('*');
@@ -66,12 +67,14 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
               break;
             }
           }
+
           (c, _) => {
             out.push(c);
             i += 1;
           }
         }
       }
+
       continue;
     }
 
@@ -82,6 +85,7 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
           out.push(chars[i]);
           i += 1;
         }
+
         while i < chars.len() {
           if chars[i] == '"'
             && chars[i + 1..]
@@ -95,11 +99,14 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
               out.push(chars[i]);
               i += 1;
             }
+
             break;
           }
+
           out.push(chars[i]);
           i += 1;
         }
+
         continue;
       }
     }
@@ -111,6 +118,7 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
         out.push('"');
         i += 1;
       }
+
       while i < chars.len() {
         if chars[i] == '\\' {
           out.push('\\');
@@ -128,12 +136,14 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
             out.push('"');
             i += 1;
           }
+
           break;
         } else {
           out.push(chars[i]);
           i += 1;
         }
       }
+
       continue;
     }
 
@@ -142,10 +152,12 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
       while i < chars.len() && token_char(chars[i]) {
         i += 1;
       }
+
       let token: String = chars[start..i].iter().collect();
       if token == "true" || token == "false" {
         out.push('#');
       }
+
       out.push_str(&token);
       continue;
     }
@@ -153,6 +165,7 @@ pub(super) fn normalize_bare_bools(input: &str) -> Cow<'_, str> {
     out.push(c);
     i += 1;
   }
+
   Cow::Owned(out)
 }
 
@@ -172,6 +185,7 @@ pub(super) fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
             .as_string()
             .map(str::to_string)
             .unwrap_or_else(|| entry.value().to_string());
+
           let item = format!("{}={}", name.value(), value);
           bad.push(format!(
             "`{item}` is parsed as a KDL property and dropped; quote it as `\"{item}\"`"
@@ -179,6 +193,7 @@ pub(super) fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
         }
       }
     }
+
     if let Some(children) = node.children() {
       for child in children.nodes() {
         walk(child, bad);
@@ -190,13 +205,16 @@ pub(super) fn reject_unquoted_eq_flags(input: &str) -> Result<(), Error> {
   let Ok(doc) = input.parse::<kdl::KdlDocument>() else {
     return Ok(());
   };
+
   let mut bad = Vec::new();
   for node in doc.nodes() {
     walk(node, &mut bad);
   }
+
   if let Some(first) = bad.into_iter().next() {
     return Err(Error::Validate(miette::miette!("{first}")));
   }
+
   Ok(())
 }
 
@@ -208,15 +226,18 @@ where
   struct Bool;
   impl<'de> serde::de::Visitor<'de> for Bool {
     type Value = Option<bool>;
+
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
       f.write_str("`#true`/`#false` or `\"true\"`/`\"false\"`")
     }
+
     fn visit_bool<E: serde::de::Error>(
       self,
       v: bool,
     ) -> Result<Self::Value, E> {
       Ok(Some(v))
     }
+
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
       match v {
         "true" => Ok(Some(true)),
@@ -224,12 +245,15 @@ where
         other => Err(E::custom(format!("expected true/false, got {other:?}"))),
       }
     }
+
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
       Ok(None)
     }
+
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
       Ok(None)
     }
+
     fn visit_some<D2: serde::Deserializer<'de>>(
       self,
       d: D2,
@@ -237,6 +261,7 @@ where
       d.deserialize_any(Bool)
     }
   }
+
   d.deserialize_option(Bool)
 }
 
@@ -252,12 +277,15 @@ where
   struct V;
   impl<'de> serde::de::Visitor<'de> for V {
     type Value = Option<Vec<String>>;
+
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
       f.write_str("A string or a list of strings")
     }
+
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
       Ok(Some(vec![v.to_string()]))
     }
+
     fn visit_seq<A: serde::de::SeqAccess<'de>>(
       self,
       mut seq: A,
@@ -266,14 +294,18 @@ where
       while let Some(s) = seq.next_element::<String>()? {
         out.push(s);
       }
+
       Ok(Some(out))
     }
+
     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
       Ok(None)
     }
+
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
       Ok(None)
     }
+
     fn visit_some<D2: serde::Deserializer<'de>>(
       self,
       d: D2,
@@ -281,5 +313,6 @@ where
       d.deserialize_any(V)
     }
   }
+
   d.deserialize_option(V)
 }

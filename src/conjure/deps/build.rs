@@ -57,11 +57,12 @@ pub(super) fn target_env(
     Language::Cpp => ("CXX", "CXXFLAGS"),
     _ => ("CC", "CFLAGS"),
   };
-  env[0].0 = compiler.into();
 
+  env[0].0 = compiler.into();
   if let Some(flags) = compile.c_flags.as_ref().map(Flags::list) {
     env.push((cflags.into(), flags.join(" ").into()));
   }
+
   if let Some(flags) = compile.ld_flags.as_ref().map(Flags::list) {
     env.push(("LDFLAGS".into(), flags.join(" ").into()));
   }
@@ -85,6 +86,7 @@ pub(super) fn target_env(
       Path::new(sysroot).join("usr/lib/pkgconfig"),
       Path::new(sysroot).join("usr/share/pkgconfig"),
     ];
+
     if let Ok(libdir) = std::env::join_paths(dirs) {
       env.push(("PKG_CONFIG_LIBDIR".into(), libdir));
     }
@@ -121,10 +123,12 @@ fn recipe(system: &BuildSystem, dir: &Path, threads: usize) -> Result<Recipe> {
         "--parallel".to_string(),
         threads.to_string(),
       ];
+
       if let Some(t) = t {
         args.push("--target".to_string());
         args.push(t.clone());
       }
+
       (
         t.clone(),
         vec![
@@ -162,6 +166,7 @@ fn recipe(system: &BuildSystem, dir: &Path, threads: usize) -> Result<Recipe> {
         "-j".to_string(),
         threads.to_string(),
       ];
+
       args.extend(t.iter().cloned());
       (
         t.clone(),
@@ -245,6 +250,7 @@ pub(super) fn build_dep(
         .env
         .as_ref()
         .is_some_and(|env| env.contains_key("CMAKE_TOOLCHAIN_FILE"));
+
     if !env.is_empty() && !has_toolchain {
       ui.println(
         Some(&StepStatus::Info),
@@ -257,17 +263,18 @@ pub(super) fn build_dep(
   }
 
   let mut recipe = recipe(&system, dir, threads)?;
-
   let header = match &system {
     BuildSystem::Just(t) => {
       format!("Building {t} [{system}] [{}]", dir.display())
     }
+
     BuildSystem::Custom(_) => format!("Building {} [{system}]", dir.display()),
     _ => match &recipe.target {
       Some(t) => format!(
         "Building {t} [{system}] [{}] using {threads} threads",
         dir.display()
       ),
+
       None => format!(
         "Building {} [{system}] using {threads} threads",
         dir.display()

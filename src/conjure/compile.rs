@@ -72,6 +72,7 @@ pub fn find_sources(
       out.push(p);
     }
   }
+
   Ok(())
 }
 
@@ -91,6 +92,7 @@ pub fn collect_sources(
       find_sources(&path, exts, &mut sources)?;
     }
   }
+
   Ok(sources)
 }
 
@@ -107,6 +109,7 @@ pub fn test_source_roots(project: &Project, root: &Path) -> Vec<PathBuf> {
     .flat_map(Flags::list)
     .map(|src| root.join(src))
     .collect();
+
   // The shared settings name whole trees, and everything under them is
   // test-only: sources are tests, util sources are compiled into each test.
   for list in [tests.src.as_ref(), tests.util.as_ref()]
@@ -115,6 +118,7 @@ pub fn test_source_roots(project: &Project, root: &Path) -> Vec<PathBuf> {
   {
     roots.extend(list.list().into_iter().map(|p| root.join(p)));
   }
+
   roots
 }
 
@@ -123,14 +127,17 @@ fn add_test(tests: &mut Tests, path: &Path, dir: &Path, skip: &[PathBuf]) {
   if skip.iter().any(|root| path.starts_with(root)) {
     return;
   }
+
   let name = if path.is_dir() {
     path.file_name()
   } else {
     path.file_stem()
   };
+
   let Some(name) = name.and_then(|s| s.to_str()) else {
     return;
   };
+
   let entry = tests.named.entry(name.to_string()).or_default();
   if entry.src.is_none() {
     let rel = path.strip_prefix(dir).unwrap_or(path);
@@ -149,12 +156,15 @@ pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
     Language::C => C_SRCS,
     Language::Cpp => CPP_SRCS,
   };
+
   let Some(tests) = project.tests.as_mut() else {
     return Ok(());
   };
+
   let Some(src) = tests.src.as_ref() else {
     return Ok(());
   };
+
   let roots = src.list();
   let skip: Vec<PathBuf> = [tests.util.as_ref(), tests.ignore.as_ref()]
     .into_iter()
@@ -169,6 +179,7 @@ pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
       add_test(tests, &root, dir, &skip);
       continue;
     }
+
     let mut entries = fs::read_dir(&root)
       .map_err(|source| ReadDir {
         path: root.clone(),
@@ -176,6 +187,7 @@ pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
       })?
       .map(|entry| entry.map(|e| e.path()).into_diagnostic())
       .collect::<Result<Vec<PathBuf>>>()?;
+
     entries.sort();
     for path in entries {
       if path.is_dir()
@@ -187,6 +199,7 @@ pub fn discover_tests(project: &mut Project, dir: &Path) -> Result<()> {
       }
     }
   }
+
   Ok(())
 }
 
@@ -254,7 +267,6 @@ pub fn compile_entries(
   }
 
   fs::create_dir_all(&obj_dir).into_diagnostic()?;
-
   let tc = toolchain::resolve(compile, &project.language)?;
   // Objects feeding a shared library must be position-independent.
   let shared_objs = project.is_library() && !project.want_static();
@@ -280,7 +292,6 @@ pub fn compile_entries(
   }
 
   common.extend(c_flags.iter().filter(|s| !s.is_empty()).cloned());
-
   sources
     .into_iter()
     .map(|src| {
@@ -291,11 +302,11 @@ pub fn compile_entries(
         .replace(['/', '\\'], "_");
 
       let obj = obj_dir.join(&rel).with_extension(tc.obj_ext());
-
       let mut arguments = common.clone();
       if depfiles {
         arguments.extend(tc.depfile(&obj.display().to_string()).1);
       }
+
       arguments.extend(
         tc.compile_tail(&src.display().to_string(), &obj.display().to_string()),
       );
@@ -345,6 +356,7 @@ pub fn compile(
         let file_pb = files.spinner(format!("Compiling {name}"));
         let result = ui.exec_env(dir, &e.arguments, env);
         tick(&pb, ui.style());
+
         if result.is_ok() {
           files.done(&file_pb, &format!("Compiling {name}"));
         } else {
@@ -354,6 +366,7 @@ pub fn compile(
             &format!("Failed to compile {name}"),
           );
         }
+
         result
       })
       .collect::<Result<()>>()
@@ -366,7 +379,6 @@ pub fn compile(
   };
 
   ui.finish(&pb, &status, &format!("Compiled {} sources", entries.len()));
-
   result
 }
 
@@ -384,6 +396,7 @@ pub fn compile_commands(
   if siblings && let Some(map) = &project.siblings {
     let mut sibs: Vec<_> = map.iter().collect();
     sibs.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+
     for (_, sib) in sibs {
       let dir = root.join(&sib.path);
       targets.push((Project::from_file(dir.join("conjure.kdl"))?, dir));
@@ -407,12 +420,14 @@ pub fn compile_commands(
       let util = tests.util.as_ref();
       let mut tests: Vec<_> = tests.iter().collect();
       tests.sort_by(|a, b| a.0.cmp(b.0));
+
       for (test_name, test) in tests {
         let test_proj =
           build::test_project(&effective, test_name, test, profile, util)?;
         let test_resolved = profile.and_then(|n| test_proj.profile(n));
         let test_out = test_resolved.map_or("default", |(n, _)| n);
         let test_eff = test_proj.with_profile(test_resolved.map(|(_, p)| p));
+
         entries.extend(
           compile_entries(
             &dir,
@@ -429,6 +444,7 @@ pub fn compile_commands(
       }
     }
   }
+
   fs::write(
     "compile_commands.json",
     serde_json::to_string_pretty(&entries).into_diagnostic()?,

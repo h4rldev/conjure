@@ -1011,10 +1011,10 @@ pub fn test(project: &Project, opts: &TestOpts, style: Style) -> Result<()> {
   // overall row, so the shared setup is not mistaken for one test's work:
   // `build_deps` builds the parent and writes the dep cache/lock, which must not
   // race with the target builds.
-  let setup = ui.child(&overall);
   let mut deps = Vec::new();
   if let Some(probe) = targets.first() {
     let mut dep_cache = fingerprint::FileCache::load(&cwd);
+    let setup = ui.child(&overall);
     deps = deps::build_deps(
       &setup,
       &probe.project,

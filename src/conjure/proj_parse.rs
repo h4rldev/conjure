@@ -545,7 +545,7 @@ pub enum GeneratePc {
   /// Shorthand: `generate_pc #false` / `#true`.
   Enabled(bool),
   /// `generate_pc { ... }`
-  Options(PcOptions),
+  Options(Box<PcOptions>),
 }
 
 impl GeneratePc {
@@ -560,13 +560,13 @@ impl GeneratePc {
   /// The options block, when this is the block form.
   pub fn options(&self) -> Option<&PcOptions> {
     match self {
-      Self::Options(o) => Some(o),
+      Self::Options(o) => Some(o.as_ref()),
       Self::Enabled(_) => None,
     }
   }
 
   pub fn merged(self, over: &GeneratePc) -> GeneratePc {
-    GeneratePc::Options(self.into_options().merge(over.to_options()))
+    GeneratePc::Options(Box::new(self.into_options().merge(over.to_options())))
   }
 
   fn into_options(self) -> PcOptions {
@@ -575,7 +575,7 @@ impl GeneratePc {
         enabled: Some(on),
         ..Default::default()
       },
-      GeneratePc::Options(o) => o,
+      GeneratePc::Options(o) => *o,
     }
   }
 
@@ -585,7 +585,7 @@ impl GeneratePc {
         enabled: Some(*on),
         ..Default::default()
       },
-      GeneratePc::Options(o) => o.clone(),
+      GeneratePc::Options(o) => (**o).clone(),
     }
   }
 }
@@ -601,26 +601,69 @@ pub struct PcOptions {
   pub version: Option<String>,
   /// Defaults to `Project.description`.
   pub description: Option<String>,
-  /// Extra `Requires.private` packages; defaults to the deps' `pkg_config` names.
+  /// Public `URL` metadata.
+  pub url: Option<String>,
+  /// Public `Cflags` entries, appended after the include directories.
+  #[serde(default, deserialize_with = "de_string_list")]
+  pub cflags: Option<Vec<String>>,
+  /// Public `Requires` entries.
   #[serde(default, deserialize_with = "de_string_list")]
   pub requires: Option<Vec<String>>,
+  /// Additional private `Requires.private` entries; inferred dependency and
+  /// `compile.pkg_config` requirements are added automatically.
+  #[serde(default, deserialize_with = "de_string_list")]
+  pub requires_private: Option<Vec<String>>,
+  /// Public `Conflicts` entries.
+  #[serde(default, deserialize_with = "de_string_list")]
+  pub conflicts: Option<Vec<String>>,
+  /// Public `Libs` entries, appended after the search and artifact flags.
+  #[serde(default, deserialize_with = "de_string_list")]
+  pub libs: Option<Vec<String>>,
+  /// Private `Libs.private` entries, appended after the inferred inputs.
+  #[serde(default, deserialize_with = "de_string_list")]
+  pub libs_private: Option<Vec<String>>,
+}
+
+/// Concatenate two manifest lists in declaration order, dropping exact repeats.
+fn merge_pc_list(
+  base: Option<Vec<String>>,
+  over: Option<Vec<String>>,
+) -> Option<Vec<String>> {
+  if base.is_none() && over.is_none() {
+    return None;
+  }
+  let mut out = Vec::new();
+  for item in base
+    .unwrap_or_default()
+    .into_iter()
+    .chain(over.unwrap_or_default())
+  {
+    if !out.contains(&item) {
+      out.push(item);
+    }
+  }
+  Some(out)
 }
 
 impl PcOptions {
-  /// `over` wins on scalars; `requires` accumulates (deduped).
-  fn merge(mut self, over: PcOptions) -> PcOptions {
-    self.enabled = over.enabled.or(self.enabled);
-    self.prefix = over.prefix.or(self.prefix);
-    self.version = over.version.or(self.version);
-    self.description = over.description.or(self.description);
-    if let Some(mut extra) = over.requires {
-      let mut base = self.requires.take().unwrap_or_default();
-      base.append(&mut extra);
-      base.sort();
-      base.dedup();
-      self.requires = Some(base);
+  /// `over` wins on scalars; list fields accumulate in order.
+  fn merge(self, over: PcOptions) -> PcOptions {
+    PcOptions {
+      enabled: over.enabled.or(self.enabled),
+      prefix: over.prefix.or(self.prefix),
+      version: over.version.or(self.version),
+      description: over.description.or(self.description),
+      url: over.url.or(self.url),
+      cflags: merge_pc_list(self.cflags, over.cflags),
+      requires: merge_pc_list(self.requires, over.requires),
+      requires_private: merge_pc_list(
+        self.requires_private,
+        over.requires_private,
+      ),
+      conflicts: merge_pc_list(self.conflicts, over.conflicts),
+      libs: merge_pc_list(self.libs, over.libs),
+      libs_private: merge_pc_list(self.libs_private, over.libs_private),
     }
-    self
   }
 }
 
@@ -850,8 +893,13 @@ where
 ///   generate_pc: bool | object (write a `.pc` for a library; default true).
 ///     `#false` disables it. A block sets `enabled`, `prefix` (install prefix;
 ///     default stays relocatable), `version`/`description` (default the
-///     project's), and `requires` (extra `Requires.private` packages; the deps'
-///     `pkg_config` names are added automatically).
+///     project's), `url`, `cflags` (appended after include flags), `libs`
+///     (appended to `Libs`), `libs_private` (appended to `Libs.private`),
+///     `conflicts`, and `requires`/`requires_private` (inferred dependency
+///     and `compile.pkg_config` packages stay private and are omitted from
+///     `Requires.private` when named in `requires`). List fields merge across
+///     profiles in declaration order with exact duplicates removed; scalar
+///     fields override.
 ///
 ///   compile {
 ///     src: [string] (source roots: directories to recurse or exact files; defaults to ["src"])
@@ -1099,6 +1147,7 @@ impl Project {
     let Some(profiles) = self.profiles.clone() else {
       return Ok(());
     };
+
     let mut folded = HashMap::with_capacity(profiles.len());
     for name in profiles.keys() {
       let mut order = Vec::new();
@@ -1109,12 +1158,16 @@ impl Project {
         &mut HashSet::new(),
         &mut order,
       )?;
+
       let mut profile = Profile::default();
       for parent in &order {
         profile = profile.merge(parent);
       }
+
+      profile.extends = profiles.get(name).and_then(|p| p.extends.clone());
       folded.insert(name.clone(), profile);
     }
+
     self.profiles = Some(folded);
     Ok(())
   }
@@ -1123,6 +1176,7 @@ impl Project {
   pub fn from_str(input: &str) -> Result<Self, Error> {
     let input = normalize_bare_bools(input);
     reject_unquoted_eq_flags(&input)?;
+
     let mut project: Project = kdl::de::from_str::<ProjectKDL>(&input)?.project;
     if let Some(deps) = &project.dependencies {
       for (name, dep) in deps {
@@ -1139,6 +1193,7 @@ impl Project {
         "invalid artifact name `{a}`: must be a plain file name"
       )));
     }
+
     for (name, profile) in project.profiles.iter().flatten() {
       if let Some(a) = &profile.artifact
         && (a.is_empty() || a.contains(['/', '\\']))
@@ -1233,6 +1288,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  compile {\n    pkg_config \"base\"\n  }\n  profiles {\n    prod {\n      pkg_config \"zstd\"\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("prod").unwrap();
     let compile = project.with_profile(Some(p)).compile.unwrap();
     assert_eq!(compile.pkg_config, Some(vec!["zstd".to_string()]));
@@ -1243,6 +1299,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  output {\n    lib \"priv\"\n  }\n  profiles {\n    prod {\n      output {\n        name \"t.so\"\n      }\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("prod").unwrap();
     let out = project.with_profile(Some(p)).output.unwrap();
     assert_eq!(out.lib.as_deref(), Some("priv"));
@@ -1262,14 +1319,17 @@ mod tests {
       Language::try_from("C".to_string()),
       Ok(Language::C)
     ));
+
     assert!(matches!(
       Language::try_from("c++".to_string()),
       Ok(Language::Cpp)
     ));
+
     assert!(matches!(
       Language::try_from("CPP".to_string()),
       Ok(Language::Cpp)
     ));
+
     assert!(Language::try_from("rust".to_string()).is_err());
   }
 
@@ -1278,6 +1338,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  tests {\n    unit {\n      src \"tests/unit.c\"\n      runner \"qemu-aarch64\" \"-L\" \"{dir}\"\n      args \"--fast\"\n      env { FOO bar }\n      timeout 30\n      expected_status 3\n    }\n  }\n}\n",
     );
+
     let test = project.tests.as_ref().unwrap().named.get("unit").unwrap();
     assert_eq!(test.timeout, Some(30));
     assert_eq!(test.expected_status, Some(3));
@@ -1293,20 +1354,24 @@ mod tests {
       ProjectType::try_from("binary".to_string()).unwrap(),
       ProjectType::Binary
     );
+
     assert_eq!(
       ProjectType::try_from("Library".to_string()).unwrap(),
       ProjectType::Library
     );
+
     assert!(ProjectType::try_from("dynamic".to_string()).is_err());
 
     assert_eq!(
       Linkage::try_from("static".to_string()).unwrap(),
       Linkage::Static
     );
+
     assert_eq!(
       Linkage::try_from("Dynamic".to_string()).unwrap(),
       Linkage::Dynamic
     );
+
     assert!(Linkage::try_from("both".to_string()).is_err());
   }
 
@@ -1337,6 +1402,7 @@ mod tests {
     let err = Project::from_str(
       "project {\n  name t\n  language c\n  type binary dynamic\n}\n",
     );
+
     assert!(err.is_err());
   }
 
@@ -1346,10 +1412,12 @@ mod tests {
       Flags::try_from(vec!["replace".into(), "-O2".into(), "".into()]).unwrap(),
       Flags::Replace(vec!["-O2".into(), "".into()])
     );
+
     assert_eq!(
       Flags::Append(vec!["-g".into(), "".into()]).list(),
       vec!["-g".to_string()]
     );
+
     assert_eq!(Flags::Append(vec![]).list(), Vec::<String>::new());
   }
 
@@ -1360,6 +1428,7 @@ mod tests {
       src: Some(Flags::Append(vec!["lib".into(), "extra".into()])),
       ..Default::default()
     };
+
     assert_eq!(c.src_roots(), vec!["lib".to_string(), "extra".to_string()]);
   }
 
@@ -1368,11 +1437,13 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  compile {\n    standard c11\n    c_flags -Wall\n    src \"src\"\n  }\n  profiles {\n    test {\n      type binary\n      link static\n      c_flags replace \"-O2\"\n      src append \"extra\"\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("test").unwrap();
     let eff = project.with_profile(Some(p));
 
     assert_eq!(eff.ty, ProjectType::Binary); // flipped
     assert!(eff.want_static()); // link overridden
+
     let compile = eff.compile.as_ref().unwrap();
     // replace wins
     assert_eq!(compile.c_flags, Some(Flags::Replace(vec!["-O2".into()])));
@@ -1381,6 +1452,7 @@ mod tests {
       compile.src_roots(),
       vec!["src".to_string(), "extra".to_string()]
     );
+
     // untouched base survives
     assert_eq!(compile.standard.as_deref(), Some("c11"));
   }
@@ -1390,6 +1462,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  compile {\n    export_all false\n  }\n  profiles {\n    prod {\n      export_all true\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("prod").unwrap();
     let compile = project.with_profile(Some(p)).compile.unwrap();
     assert_eq!(compile.export_all, Some(true));
@@ -1400,6 +1473,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type library\n  compile {\n    target \"x86_64-linux-gnu\"\n  }\n  profiles {\n    arm {\n      target \"aarch64-linux-gnu\"\n      sysroot \"/opt/sysroot\"\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("arm").unwrap();
     let compile = project.with_profile(Some(p)).compile.unwrap();
     assert_eq!(compile.target.as_deref(), Some("aarch64-linux-gnu"));
@@ -1420,6 +1494,7 @@ mod tests {
     let project = parse(
       "project {\n  name t\n  language c\n  type binary\n  dependencies {\n    a {\n      local \"../a\"\n    }\n  }\n  profiles {\n    x {\n      dependencies {\n        b {\n          local \"../b\"\n        }\n      }\n    }\n  }\n}\n",
     );
+
     let p = project.profiles.as_ref().unwrap().get("x").unwrap();
     let eff = project.with_profile(Some(p));
     let deps = eff.dependencies.as_ref().unwrap();
@@ -1433,23 +1508,24 @@ mod tests {
       remote: Some(Remote::GitHub("o/r".into())),
       ..Default::default()
     };
-    assert!(remote_only.validate().is_ok());
 
+    assert!(remote_only.validate().is_ok());
     let both = Dependency {
       remote: Some(Remote::GitHub("o/r".into())),
       local: Some("../x".into()),
       ..Default::default()
     };
+
     assert!(both.validate().is_err());
 
     let neither = Dependency::default();
     assert!(neither.validate().is_err());
-
     let local_transport = Dependency {
       local: Some("../x".into()),
       transport: Some(Transport::Ssh),
       ..Default::default()
     };
+
     assert!(local_transport.validate().is_err());
   }
 
@@ -1459,27 +1535,30 @@ mod tests {
       Remote::try_from(vec!["github".into(), "o/r".into()]).unwrap(),
       Remote::GitHub("o/r".into())
     );
+
     assert!(Remote::try_from(vec!["github".into()]).is_err());
     assert!(Remote::try_from(vec!["gitlab".into(), "o/r".into()]).is_err());
-
     assert_eq!(
       Transport::try_from("HTTPS".to_string()).unwrap(),
       Transport::Https
     );
-    assert!(Transport::try_from("ftp".to_string()).is_err());
 
+    assert!(Transport::try_from("ftp".to_string()).is_err());
     assert_eq!(
       BuildSystem::try_from(vec!["cmake".into(), "libx".into()]).unwrap(),
       BuildSystem::CMake(Some("libx".into()))
     );
+
     assert_eq!(
       BuildSystem::try_from(vec!["conjure".into()]).unwrap(),
       BuildSystem::Conjure(None)
     );
+
     assert_eq!(
       BuildSystem::try_from(vec!["just".into()]).unwrap(),
       BuildSystem::Just("build".into())
     );
+
     assert_eq!(
       BuildSystem::try_from(vec!["sh".into(), "-c".into(), "make".into()])
         .unwrap(),
@@ -1501,6 +1580,7 @@ mod tests {
     let p = parse(
       "project {\n  name t\n  language c\n  type binary\n  compile {\n    arch x64\n  }\n  profiles {\n    x86 {\n      arch x86\n    }\n  }\n}\n",
     );
+
     let prof = p.profiles.as_ref().unwrap().get("x86").unwrap();
     assert_eq!(
       p.with_profile(Some(prof)).compile.unwrap().arch,
@@ -1521,6 +1601,7 @@ mod tests {
       let src = format!(
         "project {{\n  name t\n  language c\n  type binary\n  output {{\n    symlink_binaries {value}\n  }}\n}}"
       );
+
       assert_eq!(
         parse(&src).output.unwrap().symlink_binaries,
         Some(expected),
@@ -1563,6 +1644,7 @@ mod tests {
     let p = parse(
       "project {\n  name t\n  language c\n  type library\n  link static\n  profiles {\n    debug {\n      artifact \"t-debug\"\n    }\n  }\n}",
     );
+
     let prof = p.profile("debug").unwrap().1;
     assert_eq!(p.with_profile(Some(prof)).artifact_name(), "t-debug");
     assert_eq!(p.artifact_name(), "t");
@@ -1579,6 +1661,7 @@ mod tests {
     let p = parse(
       "project {\n  name t\n  language c\n  type binary\n  profiles {\n    base {\n      c_flags -DBASE\n    }\n    extra {\n      c_flags -DEXTRA\n    }\n    combo {\n      extends \"base\" \"extra\"\n      c_flags -DCOMBO\n    }\n  }\n}",
     );
+
     let combo = p.profile("combo").unwrap().1;
     assert_eq!(
       combo.c_flags.as_ref().unwrap().list(),
@@ -1596,29 +1679,61 @@ mod tests {
   }
 
   #[test]
-  fn generate_pc_requires_accepts_one_or_many() {
+  fn generate_pc_requires_private_accepts_one_or_many() {
     let one = parse(
-      "project {\n  name t\n  language c\n  type library\n  link static\n  generate_pc {\n    requires \"zlib\"\n  }\n}",
+      "project {\n  name t\n  language c\n  type library\n  link static\n  generate_pc {\n    requires_private \"zlib\"\n  }\n}",
     );
+
     assert_eq!(
       one
         .generate_pc
         .as_ref()
         .and_then(GeneratePc::options)
-        .and_then(|o| o.requires.clone()),
+        .and_then(|o| o.requires_private.clone()),
       Some(vec!["zlib".to_string()])
     );
 
     let two = parse(
-      "project {\n  name t\n  language c\n  type library\n  link static\n  generate_pc {\n    requires \"zlib\" \"harfbuzz\"\n  }\n}",
+      "project {\n  name t\n  language c\n  type library\n  link static\n  generate_pc {\n    requires_private \"zlib\" \"harfbuzz\"\n  }\n}",
     );
+
     assert_eq!(
       two
         .generate_pc
         .as_ref()
         .and_then(GeneratePc::options)
-        .and_then(|o| o.requires.clone()),
+        .and_then(|o| o.requires_private.clone()),
       Some(vec!["zlib".to_string(), "harfbuzz".to_string()])
+    );
+  }
+
+  #[test]
+  fn generate_pc_lists_merge_in_order_and_dedup() {
+    let p = parse(
+      "project {\n  name t\n  language c\n  type library\n  link static\n  generate_pc {\n    version \"1.0.0\"\n    cflags \"-DBASE\" \"-DDUP\"\n    requires_private \"zlib\"\n  }\n  profiles {\n    prod {\n      generate_pc {\n        version \"2.0.0\"\n        cflags \"-DDUP\" \"-DPROD\"\n        requires_private \"dep\" \"zlib\"\n      }\n    }\n  }\n}",
+    );
+
+    let (_, prof) = p.profile("prod").unwrap();
+    let eff = p.with_profile(Some(prof));
+    let o = eff
+      .generate_pc
+      .as_ref()
+      .and_then(GeneratePc::options)
+      .unwrap();
+
+    assert_eq!(o.version.as_deref(), Some("2.0.0"));
+    assert_eq!(
+      o.cflags.clone(),
+      Some(vec![
+        "-DBASE".to_string(),
+        "-DDUP".to_string(),
+        "-DPROD".to_string()
+      ])
+    );
+
+    assert_eq!(
+      o.requires_private.clone(),
+      Some(vec!["zlib".to_string(), "dep".to_string()])
     );
   }
 

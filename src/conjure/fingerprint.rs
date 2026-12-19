@@ -97,6 +97,7 @@ fn hash_file(path: &Path, size: u64) -> Result<u64> {
   let mut h = DefaultHasher::new();
   (size as usize).hash(&mut h);
   let mut buf = [0u8; 64 * 1024];
+
   loop {
     let n = file.read(&mut buf).map_err(|source| ReadPath {
       path: path.to_path_buf(),
@@ -107,6 +108,7 @@ fn hash_file(path: &Path, size: u64) -> Result<u64> {
     }
     h.write(&buf[..n]);
   }
+
   Ok(h.finish())
 }
 
@@ -144,6 +146,7 @@ fn file_fingerprint_inner(
 
     out.push(format!("file:{}:{hash:016x}", path.display()));
   }
+
   out.sort();
   Ok(out)
 }
@@ -178,6 +181,7 @@ pub fn dir_fingerprint(dir: &Path, cache: &mut FileCache) -> Result<String> {
     .into_iter()
     .filter(|path| !is_generated(dir, path))
     .collect();
+
   Ok(file_fingerprint(cache, &files)?.join(","))
 }
 
@@ -200,6 +204,7 @@ pub fn split(fp: &str) -> (String, BTreeMap<PathBuf, u64>) {
       None => base.push(item),
     }
   }
+
   (base.join("|"), files)
 }
 
@@ -268,13 +273,11 @@ pub fn fingerprint(
   }
 
   items.extend(pkg_cflags.iter().filter(|s| !s.is_empty()).cloned());
-
   if let Some(f) = &compile.ld_flags {
     items.push(format!("{:?}", f));
   }
 
   items.extend(dep_commits.iter().map(|s| s.to_string()));
-
   let roots = compile.src_roots();
   let mut sources = collect_sources(dir, &roots, exts)?;
 
@@ -282,8 +285,8 @@ pub fn fingerprint(
   if !excludes.is_empty() {
     sources.retain(|src| !excludes.iter().any(|e| src.starts_with(e)));
   }
-  items.extend(file_fingerprint(cache, &sources)?);
 
+  items.extend(file_fingerprint(cache, &sources)?);
   let dep_graph = super::incremental::DepGraph::load(dir, profile_name);
   let dep_files = dep_graph.files();
 
@@ -362,6 +365,7 @@ pub fn replace_depfiles(
   let Some(first) = first else {
     return Ok(None);
   };
+
   if last + 1 - first != count {
     return Ok(None);
   }
@@ -371,6 +375,7 @@ pub fn replace_depfiles(
   out.extend_from_slice(&items[..first]);
   out.extend(new_entries.iter().map(String::as_str));
   out.extend_from_slice(&items[last + 1..]);
+
   Ok(Some(out.join("|")))
 }
 
@@ -380,6 +385,7 @@ mod tests {
   use crate::conjure::proj_parse::{
     Arch, Compile, Dependency, Flags, Language, Project,
   };
+
   use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -417,6 +423,7 @@ mod tests {
       compile: Some(Default::default()),
       ..Default::default()
     };
+
     let mut b = a.clone();
 
     // Same deps, inserted into the maps in opposite orders.
@@ -454,6 +461,7 @@ mod tests {
       compile: Some(Default::default()),
       ..Default::default()
     };
+
     project.compile.as_mut().unwrap().cc = Some("cc".into()); // any stable setting
 
     let mut cache = FileCache::default();
@@ -491,6 +499,7 @@ mod tests {
       compile: Some(Default::default()),
       ..Default::default()
     };
+
     project.compile.as_mut().unwrap().src =
       Some(Flags::Append(vec!["a.c".into()]));
 
@@ -534,15 +543,18 @@ mod tests {
       ld_flags: Some(Flags::Append(vec!["-flto".into()])),
       ..Default::default()
     };
+
     let full = Project {
       name: "x".into(),
       language: Language::C,
       compile: Some(compile),
       ..Default::default()
     };
+
     let fp =
       fingerprint(&full, &base, "default", &[], &[], &mut FileCache::default())
         .unwrap();
+
     assert!(!fp.is_empty());
 
     // The all-None shape takes the other side of every `if let Some`.
@@ -552,6 +564,7 @@ mod tests {
       compile: Some(Compile::default()),
       ..Default::default()
     };
+
     fingerprint(&bare, &base, "default", &[], &[], &mut FileCache::default())
       .unwrap();
 
@@ -572,6 +585,7 @@ mod tests {
       hash_file(&path, bytes.len() as u64).unwrap(),
       expected.finish()
     );
+
     let _ = std::fs::remove_file(&path);
   }
 

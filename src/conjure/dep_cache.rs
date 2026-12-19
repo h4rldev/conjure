@@ -70,11 +70,13 @@ impl DepCache {
     {
       return false;
     }
+
     self
       .projects
       .entry(scope.to_string())
       .or_default()
       .insert(name.to_string(), CachedDep { key, lib });
+
     true
   }
 

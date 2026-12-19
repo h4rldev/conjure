@@ -54,6 +54,7 @@ fn copy_sources(from: &Path, to: &Path) -> Result<()> {
       if is_build_dir(&path) {
         continue;
       }
+
       fs::create_dir_all(&dest).into_diagnostic()?;
       copy_sources(&path, &dest)?;
     } else if !is_build_artifact(&path) {
@@ -62,6 +63,7 @@ fn copy_sources(from: &Path, to: &Path) -> Result<()> {
       fs::copy(&path, &dest).into_diagnostic()?;
     }
   }
+
   Ok(())
 }
 

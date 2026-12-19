@@ -172,6 +172,7 @@ fn collect_libs(
       return Ok(true);
     }
   }
+
   Ok(false)
 }
 
@@ -294,8 +295,8 @@ fn fetch_remotes(
     .num_threads(threads)
     .build()
     .into_diagnostic()?;
-  let started = Instant::now();
 
+  let started = Instant::now();
   let result: Result<Vec<Option<Resolved>>> = pool.install(|| {
     fetches
       .par_iter()
@@ -310,6 +311,7 @@ fn fetch_remotes(
                 f.dep_dir.display()
               )
             })?;
+
             git::ensure_cloned_at(
               parent,
               &f.url,
@@ -317,9 +319,11 @@ fn fetch_remotes(
               Some(bar),
               ui.style(),
             )?;
+
             git::checkout(&f.dep_dir, commit)?;
             None
           }
+
           Pin::Resolve => Some(resolve_remote(
             f.name,
             f.dep,
@@ -339,6 +343,7 @@ fn fetch_remotes(
             elapsed(ui.style(), fetch_started.elapsed())
           ),
         )?;
+
         Ok(resolved)
       })
       .collect()
@@ -349,6 +354,7 @@ fn fetch_remotes(
       if !bar.is_finished() {
         bar.finish_and_clear();
       }
+
       let _ = ui.println(
         Some(&StepStatus::Failure),
         format!(
@@ -392,17 +398,19 @@ pub fn manifestless_project(
       .clone()
       .unwrap_or_else(|| parent_compile.src_roots()),
   ));
+
   let mut include = vec![];
   if let Some(parent_inc) = &parent_compile.include {
     for inc in parent_inc.list() {
       include.push(parent_dir.join(inc).display().to_string());
     }
   }
+
   if let Some(dep_inc) = &dep.include {
     include.extend(dep_inc.iter().filter(|s| !s.is_empty()).cloned());
   }
-  compile.include = (!include.is_empty()).then_some(Flags::Append(include));
 
+  compile.include = (!include.is_empty()).then_some(Flags::Append(include));
   Ok(Project {
     name: name.to_string(),
     language: parent.language.clone(),
@@ -429,6 +437,7 @@ pub fn local_dep_fingerprint(
     .local
     .as_ref()
     .ok_or_else(|| miette::miette!("Dependency `{name}` is not local"))?;
+
   let dep_dir = parent_dir.join(local);
   let kdl = dep_dir.join("conjure.kdl");
 
@@ -482,8 +491,8 @@ fn build_conjure_dep<'a>(
     ctx.root,
     &target_scope(&scope_of(ctx.root, ctx.dir), ctx.parent),
   );
-  let kdl = dep_dir.join("conjure.kdl");
 
+  let kdl = dep_dir.join("conjure.kdl");
   let mut child = if kdl.is_file() {
     Project::from_file(&kdl)?
   } else {
@@ -503,12 +512,12 @@ fn build_conjure_dep<'a>(
 
   let child_profile = ctx.profile.and_then(|name| child.profile(name));
   let effective = child.with_profile(child_profile.map(|(_, p)| p));
-
   miette::ensure!(
     effective.is_library(),
     help = "Conjure dependencies must be libraries (`type library`)",
     "dependency `{name}` is a binary conjure project, which can't be linked"
   );
+
   miette::ensure!(
     !(ctx.parent.want_static() && !effective.want_static()),
     help = "Set the dependency to `link static`, or make this project dynamic",
@@ -574,6 +583,7 @@ pub fn dep_include_dirs(
     .as_ref()
     .map(|d| d.iter().collect())
     .unwrap_or_default();
+
   deps.sort_by(|a, b| a.0.cmp(b.0));
   for (name, dep) in deps {
     let base = dep_build_dir(name, dep, dir, root, &scope, project);
@@ -631,6 +641,7 @@ pub fn build_deps(
   let mut cache = DepCache::load(root);
   let mut cache_dirty = false;
   let link_deps = !(proj.is_library() && want_static);
+
   // Computed once: every external dep build gets the same target defaults.
   let dep_env = target_env(compile, &proj.language)?;
 
@@ -640,6 +651,7 @@ pub fn build_deps(
     if dep.local.is_some() {
       continue;
     }
+
     let dep_dir = scope_dir(&dep_base, &scope).join(name);
     let url = dep_url(dep, name)?;
     match lock.entries().get(name) {
@@ -656,6 +668,7 @@ pub fn build_deps(
           pin: Pin::Commit(locked.commit.clone()),
         });
       }
+
       None => fetches.push(RemoteFetch {
         name,
         dep,
@@ -681,6 +694,7 @@ pub fn build_deps(
       relocked = true;
     }
   }
+
   if relocked {
     lock.save(dir.join("conjure.lock"))?;
   }
@@ -707,12 +721,14 @@ pub fn build_deps(
             file_cache,
           )?
         );
+
         let dep_dir = stage_local_dep(
           &source,
           &scope_dir(&dep_base, &scope).join(name),
           stages_local(proj, dep, &source),
           &key,
         )?;
+
         match cache.hit(&scope, name, &key) {
           Some(lib) => {
             ui.println(
@@ -724,6 +740,7 @@ pub fn build_deps(
           None => DepWork::Local { dep_dir, key },
         }
       }
+
       None => {
         let locked = lock.entries().get(name).ok_or_else(|| {
           miette::miette!(
@@ -778,12 +795,14 @@ pub fn build_deps(
     {
       cache_dirty |= cache.insert(&scope, job.name, key.clone(), lib.clone());
     }
+
     libs.push(lib);
   }
 
   if cache_dirty {
     cache.save(root);
   }
+
   Ok(libs)
 }
 
@@ -815,6 +834,7 @@ pub fn resolve_pkg_config(
       dep: None,
       compile: project.compile.as_ref(),
     })?;
+
     cflags.extend(cf);
     libs.extend(lb);
   }
@@ -826,7 +846,6 @@ pub fn resolve_pkg_config(
     .unwrap_or_default();
 
   deps.sort_by(|a, b| a.0.cmp(b.0));
-
   for (name, dep) in deps {
     let Some(pkgs) = &dep.pkg_config else {
       continue;
@@ -842,6 +861,7 @@ pub fn resolve_pkg_config(
       dep: Some(name),
       compile: project.compile.as_ref(),
     })?;
+
     cflags.extend(cf);
     libs.extend(lb);
   }
@@ -882,6 +902,7 @@ fn run_pkg_config(q: PkgConfigQuery<'_>) -> Result<(Vec<String>, Vec<String>)> {
       Path::new(sysroot).join("usr/lib/pkgconfig"),
       Path::new(sysroot).join("usr/share/pkgconfig"),
     ];
+
     if let Ok(libdir) = std::env::join_paths(dirs) {
       cmd.env("PKG_CONFIG_LIBDIR", libdir);
     }
@@ -896,7 +917,6 @@ fn run_pkg_config(q: PkgConfigQuery<'_>) -> Result<(Vec<String>, Vec<String>)> {
   }
 
   cmd.args(q.pkgs);
-
   let what = q
     .dep
     .map(|d| format!("dependency `{d}`"))
@@ -931,9 +951,11 @@ mod tests {
     manifestless_project, scope_dir, scope_of, split_cflags_and_libs,
     target_scope,
   };
+
   use crate::conjure::proj_parse::{
     BuildSystem, Compile, Dependency, Flags, Language, Project, ProjectType,
   };
+
   use std::path::Path;
 
   #[test]
@@ -959,11 +981,11 @@ mod tests {
   fn target_scope_appends_the_triple() {
     let mut project = Project::default();
     assert_eq!(target_scope("libs/s", &project), "libs/s");
-
     project.compile = Some(Compile {
       target: Some("aarch64-linux-gnu".into()),
       ..Default::default()
     });
+
     assert_eq!(target_scope("libs/s", &project), "libs/s/aarch64-linux-gnu");
     assert_eq!(
       target_scope(".", &project),
@@ -1058,11 +1080,13 @@ mod tests {
       assert!(!is_shared("libx.a"));
       assert!(!is_static("libx.so"));
     }
+
     #[cfg(target_os = "macos")]
     {
       assert!(is_shared("libx.dylib"));
       assert!(!is_shared("libx.a"));
     }
+
     #[cfg(all(windows, target_env = "msvc"))]
     {
       assert!(is_shared("x.dll"));
@@ -1071,6 +1095,7 @@ mod tests {
       assert!(!is_shared("x.lib"));
       assert!(!is_static("x.dll"));
     }
+
     #[cfg(all(windows, target_env = "gnu"))]
     {
       assert!(is_shared("x.dll"));
@@ -1078,6 +1103,7 @@ mod tests {
       assert!(!is_shared("libx.a"));
       assert!(!is_static("x.dll"));
     }
+
     assert!(!is_static("notes.txt"));
   }
 
@@ -1085,6 +1111,7 @@ mod tests {
   fn pkg_config_output_split() {
     let (cflags, libs) =
       split_cflags_and_libs("-I/inc -O2 -L/lib -lz -Wl,-rpath,/x -pthread");
+
     assert_eq!(cflags, vec!["-I/inc", "-O2"]);
     assert_eq!(libs, vec!["-L/lib", "-lz", "-Wl,-rpath,/x", "-pthread"]);
   }
@@ -1105,7 +1132,6 @@ mod tests {
 
     std::fs::write(dir.join(".git").join(shared), "").unwrap();
     std::fs::write(dir.join(".libs").join(shared), "").unwrap();
-
     assert_eq!(
       find_lib(&dir, false).unwrap(),
       dir.join(".libs").join(shared)
@@ -1126,6 +1152,7 @@ mod tests {
       _ if cfg!(target_os = "macos") => "libx.dylib",
       _ => "libx.so",
     };
+
     let statik = if cfg!(all(windows, target_env = "msvc")) {
       "x.lib"
     } else {
@@ -1166,9 +1193,11 @@ mod tests {
 
     assert_eq!(child.ty, ProjectType::Library);
     assert_eq!(child.language, Language::C);
+
     let compile = child.compile.as_ref().unwrap();
     assert_eq!(compile.src_roots(), vec!["source"]); // dep.src wins
     assert_eq!(compile.standard.as_deref(), Some("c11")); // inherited
+
     let inc = compile.include.as_ref().unwrap().list();
     let expected_parent = Path::new("/p").join("inc").display().to_string();
     assert!(inc.contains(&expected_parent.to_string())); // parent include rooted
@@ -1179,6 +1208,7 @@ mod tests {
     let bare =
       manifestless_project(&parent, &dep("../d"), "d", Path::new("/p"))
         .unwrap();
+
     let compile = bare.compile.as_ref().unwrap();
     assert_eq!(compile.src_roots(), vec!["src"]);
     assert!(compile.include.is_some()); // parent's include still carried

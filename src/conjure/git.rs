@@ -44,6 +44,7 @@ fn creds<'a>() -> git2::RemoteCallbacks<'a> {
 
     Err(git2::Error::from_str("No supported credential method"))
   });
+
   c
 }
 
@@ -95,6 +96,7 @@ fn fetch(ui: Option<&Ui>, url: &str, dir: &Path) -> Result<()> {
       "objects",
     )
   });
+
   let style = ui.map_or(
     Style {
       color: false,
@@ -102,6 +104,7 @@ fn fetch(ui: Option<&Ui>, url: &str, dir: &Path) -> Result<()> {
     },
     Ui::style,
   );
+
   let mut fo = fetch_options(pb.as_ref(), style);
   let result = remote.fetch(
     &["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
@@ -162,8 +165,8 @@ pub fn ensure_cloned_at(
   if dir.is_dir() {
     return Ok(dir);
   }
-  fs::create_dir_all(base).into_diagnostic()?;
 
+  fs::create_dir_all(base).into_diagnostic()?;
   let mut builder = git2::build::RepoBuilder::new();
   builder.fetch_options(fetch_options(pb, style));
   builder.clone(url, &dir).into_diagnostic()?;
@@ -184,6 +187,7 @@ pub fn ensure_cloned(
     },
     Ui::style,
   );
+
   let dir = ensure_cloned_at(&cache_dir(), url, name, pb.as_ref(), style)?;
   if let (Some(ui), Some(pb)) = (ui, &pb) {
     ui.finish(pb, &StepStatus::Success, &format!("Cloned {name}"));
@@ -243,5 +247,6 @@ pub fn checkout(dir: &Path, commit: &str) -> Result<()> {
   repo
     .reset(&obj, git2::ResetType::Hard, None)
     .into_diagnostic()?;
+
   Ok(())
 }

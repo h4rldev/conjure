@@ -1,3 +1,43 @@
+# v0.6.3
+
+Highlights since 0.6.2.
+
+### Complete pkg-config files
+
+`generate_pc` now supports public `cflags`, `libs`, `requires`, and
+`conflicts`, plus `url`, private `requires_private`, and explicit
+`libs_private`. Include directories come first in `Cflags`, followed by any
+explicit `cflags`; the line is emitted even when a project has no include
+directories. `Libs` keeps the artifact flags and appends explicit `libs`,
+while `Libs.private` keeps non-pkg-config inputs and adds `libs_private` last.
+
+Inferred `compile.pkg_config` and dependency packages remain private. A package
+named explicitly in public `requires` is omitted from `Requires.private`, and
+mixed pkg-config and non-pkg-config link inputs no longer lose their private
+libraries.
+
+Manifest note: `generate_pc.requires` now writes the public `Requires` field.
+Use `generate_pc.requires_private` for the previous private-only behavior.
+
+### Profile and test visibility
+
+`conjure profiles` (alias `conjure profile`) lists available profiles and their
+direct `extends` chains. `conjure profiles <name>` shows the resolved effective
+project for that profile, including compile settings, output layout, tests,
+dependencies, and siblings.
+
+`conjure tests` lists effective tests after profile merging and discovery;
+`conjure tests -p <profile>` does the same for a profile, and `conjure as
+<profile> tests` works without repeating `-p`. Mistyped profile names now
+suggest a close match in `profiles`, `as`, `build`, `test`, and
+`compile-commands`.
+
+### Fixes
+
+- When `conjure test` rebuilt the parent library, finished compile and link bars
+  could remain attached to the progress display and be redrawn after the test
+  run. The setup display is now dropped before target compilation and running.
+
 # v0.6.2
 
 Highlights since 0.6.1.

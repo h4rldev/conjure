@@ -1826,11 +1826,16 @@ fn library_generates_pkg_config_file() {
     .join("pkgconfig")
     .join("greet.pc");
   let text = fs::read_to_string(&pc).unwrap();
-  assert!(text.contains("Name: greet"), "{text}");
-  assert!(text.contains("Version: 1.2.3"), "{text}");
-  assert!(text.contains("Description: Greeting helpers"), "{text}");
-  assert!(text.contains("Libs: -L${libdir} -lgreet"), "{text}");
-  assert!(text.contains("-I${prefix}/include"), "{text}");
+  assert_eq!(
+    text,
+    "prefix=${pcfiledir}/../../..\n\
+     libdir=${prefix}/lib/default\n\
+     Name: greet\n\
+     Description: Greeting helpers\n\
+     Version: 1.2.3\n\
+     Cflags: -I${prefix}/include\n\
+     Libs: -L${libdir} -lgreet\n"
+  );
 }
 
 #[test]
@@ -2054,6 +2059,230 @@ fn pkg_config_requires_private_lists_declared_packages() {
     .join("app.pc");
   let text = fs::read_to_string(&pc).unwrap();
   assert!(text.contains("Requires.private: zlib"), "{text}");
+  assert!(!text.contains("-lz"), "{text}");
+}
+
+#[test]
+fn pkg_config_metadata_and_flags_have_dedicated_fields() {
+  if !have_cc() {
+    return;
+  }
+  let dir = tmp("pc_fields");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name greet
+  language c
+  type library
+  link static
+  version "1.2.3"
+  description "Greeting helpers"
+  compile {
+    standard c11
+    include "include"
+  }
+  generate_pc {
+    url "https://example.invalid/greet"
+    cflags "-DHTILS_THREAD_SAFE"
+    requires "dep >= 1.0"
+    requires_private "zlib" "dep"
+    conflicts "olddep < 2"
+    libs "-pthread"
+    libs_private "-lm"
+  }
+}
+"#,
+  );
+  write(
+    &dir.join("src").join("greet.c"),
+    "int greet(void) { return 42; }\n",
+  );
+  write(&dir.join("include").join("greet.h"), "int greet(void);\n");
+
+  conjure(&dir, &["build"]);
+
+  let pc = dir
+    .join("lib")
+    .join("default")
+    .join("pkgconfig")
+    .join("greet.pc");
+  let text = fs::read_to_string(&pc).unwrap();
+  assert!(
+    text.contains("URL: https://example.invalid/greet\n"),
+    "{text}"
+  );
+  assert!(
+    text.contains("Cflags: -I${prefix}/include -DHTILS_THREAD_SAFE\n"),
+    "{text}"
+  );
+  assert!(
+    text.contains("Libs: -L${libdir} -lgreet -pthread\n"),
+    "{text}"
+  );
+  assert!(text.contains("Requires: dep >= 1.0\n"), "{text}");
+  assert!(text.contains("Requires.private: zlib\n"), "{text}");
+  assert!(!text.contains("Requires.private: zlib dep"), "{text}");
+  assert!(text.contains("Conflicts: olddep < 2\n"), "{text}");
+  assert!(text.contains("Libs.private: -lm\n"), "{text}");
+}
+
+#[test]
+fn pkg_config_cflags_only_emits_cflags() {
+  if !have_cc() {
+    return;
+  }
+  let dir = tmp("pc_cflags_only");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name greet
+  language c
+  type library
+  link static
+  compile { standard c11 }
+  generate_pc { cflags "-DHTILS_THREAD_SAFE" }
+}
+"#,
+  );
+  write(
+    &dir.join("src").join("greet.c"),
+    "int greet(void) { return 42; }\n",
+  );
+
+  conjure(&dir, &["build"]);
+
+  let pc = dir
+    .join("lib")
+    .join("default")
+    .join("pkgconfig")
+    .join("greet.pc");
+  let text = fs::read_to_string(&pc).unwrap();
+  assert!(text.contains("Cflags: -DHTILS_THREAD_SAFE\n"), "{text}");
+}
+
+#[test]
+fn pkg_config_false_profile_skips_base_options() {
+  if !have_cc() {
+    return;
+  }
+  let dir = tmp("pc_profile_off");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name greet
+  language c
+  type library
+  link static
+  compile { standard c11 }
+  generate_pc {
+    cflags "-DBASE"
+    url "https://example.invalid/greet"
+  }
+  profiles {
+    prod {
+      generate_pc #false
+    }
+  }
+}
+"#,
+  );
+  write(
+    &dir.join("src").join("greet.c"),
+    "int greet(void) { return 42; }\n",
+  );
+
+  conjure(&dir, &["as", "prod", "build"]);
+  assert!(
+    !dir
+      .join("lib")
+      .join("prod")
+      .join("pkgconfig")
+      .join("greet.pc")
+      .exists()
+  );
+}
+
+#[test]
+fn pkg_config_mixed_private_inputs_are_retained() {
+  if !have_cc() || !pkg_config_has("zlib") {
+    return;
+  }
+  let base = tmp("pc_mixed");
+  write(
+    &base.join("plain").join("conjure.kdl"),
+    r#"project {
+  name plain
+  language c
+  type library
+  link dynamic
+  compile { standard c11 }
+}
+"#,
+  );
+  write(
+    &base.join("plain").join("src").join("plain.c"),
+    "int plain(void) { return 1; }\n",
+  );
+  write(
+    &base.join("zdep").join("conjure.kdl"),
+    r#"project {
+  name zdep
+  language c
+  type library
+  link dynamic
+  compile { standard c11 }
+}
+"#,
+  );
+  write(
+    &base.join("zdep").join("src").join("zdep.c"),
+    "int zdep(void) { return 2; }\n",
+  );
+
+  let app = base.join("app");
+  write(
+    &app.join("conjure.kdl"),
+    r#"project {
+  name mixed
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    ld_flags -lm
+  }
+  generate_pc { libs_private "-ldl" }
+  dependencies {
+    plain { local "../plain" }
+    zdep {
+      local "../zdep"
+      pkg_config "zlib"
+    }
+  }
+}
+"#,
+  );
+  write(
+    &app.join("src").join("mixed.c"),
+    "int plain(void);\nint mixed(void) { return plain(); }\n",
+  );
+
+  conjure(&app, &["build"]);
+  let pc = app
+    .join("lib")
+    .join("default")
+    .join("pkgconfig")
+    .join("mixed.pc");
+  let text = fs::read_to_string(&pc).unwrap();
+  assert!(text.contains("Requires.private: zlib\n"), "{text}");
+  let private = text
+    .lines()
+    .find(|line| line.starts_with("Libs.private: "))
+    .unwrap_or_else(|| panic!("missing Libs.private:\n{text}"));
+  assert!(private.starts_with("Libs.private: -lm "), "{text}");
+  assert!(private.contains("plain"), "{text}");
+  assert!(private.contains("zdep"), "{text}");
+  assert!(private.ends_with(" -ldl"), "{text}");
   assert!(!text.contains("-lz"), "{text}");
 }
 
@@ -2763,4 +2992,122 @@ fn binary_project_tests_need_no_library() {
     "{}",
     combined(&out)
   );
+}
+
+#[test]
+fn profiles_lists_inheritance_and_overviews_effective_profile() {
+  let dir = tmp("profiles_show");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    c_flags -DBASE
+  }
+  tests {
+    tests_src "src/tests"
+  }
+  profiles {
+    release {
+      c_flags "-O2"
+    }
+    debug {
+      extends "release"
+      c_flags -g
+    }
+  }
+}
+"#,
+  );
+  write(
+    &dir.join("src/tests/unit.c"),
+    "int main(void) { return 0; }\n",
+  );
+
+  let out = conjure(&dir, &["profiles"]);
+  let text = String::from_utf8_lossy(&out.stdout);
+  assert!(text.contains("debug  extends release"), "{text}");
+  assert!(text.lines().any(|line| line == "release"), "{text}");
+
+  let out = conjure(&dir, &["profiles", "debug"]);
+  let text = String::from_utf8_lossy(&out.stdout);
+  assert!(text.contains("profile: debug"), "{text}");
+  assert!(text.contains("inherits: release"), "{text}");
+  assert!(
+    text.contains("project: core (c, library, dynamic)"),
+    "{text}"
+  );
+  assert!(text.contains("c_flags: -DBASE -O2 -g"), "{text}");
+  assert!(text.contains("tests: unit"), "{text}");
+
+  for args in [
+    vec!["profiles", "relase"],
+    vec!["build", "-p", "relase"],
+    vec!["test", "-p", "relase"],
+    vec!["compile-commands", "-p", "relase"],
+    vec!["as", "relase", "build"],
+  ] {
+    let out = run(&dir, &args);
+    assert!(!out.status.success(), "{args:?} should fail");
+    let text = combined(&out);
+    assert!(text.contains("did you mean `release`?"), "{args:?}: {text}");
+  }
+}
+
+#[test]
+fn tests_lists_effective_tests_and_works_through_as() {
+  let dir = tmp("tests_show");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+  }
+ tests {
+    alpha {
+      src "tests/alpha.c"
+    }
+  }
+  profiles {
+    dev {
+      tests {
+        tests_src "src/dev_tests"
+      }
+    }
+  }
+}
+"#,
+  );
+  write(
+    &dir.join("src/dev_tests/dev.c"),
+    "int main(void) { return 0; }\n",
+  );
+  write(&dir.join("tests/alpha.c"), "int main(void) { return 0; }\n");
+
+  let out = conjure(&dir, &["tests"]);
+  let text = String::from_utf8_lossy(&out.stdout);
+  assert!(text.lines().any(|line| line == "tests:"), "{text}");
+  assert!(text.contains("  alpha:"), "{text}");
+  assert!(text.contains("tests/alpha.c"), "{text}");
+  assert!(!text.contains("  dev:"), "{text}");
+
+  let out = conjure(&dir, &["tests", "-p", "dev"]);
+  let text = String::from_utf8_lossy(&out.stdout);
+  assert!(text.contains("tests (profile dev):"), "{text}");
+  assert!(text.contains("tests_src: src/dev_tests"), "{text}");
+  assert!(text.contains("  dev:"), "{text}");
+  assert!(text.contains("  alpha:"), "{text}");
+  assert!(!text.contains("  base:"), "{text}");
+
+  let as_out = conjure(&dir, &["as", "dev", "tests"]);
+  let as_text = String::from_utf8_lossy(&as_out.stdout);
+  assert_eq!(as_text, text);
 }

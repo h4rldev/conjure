@@ -112,6 +112,7 @@ mod tests {
       compile: Some(Compile::default()),
       ..Default::default()
     };
+
     make_proj(&dir, c).unwrap();
     assert!(dir.join("src/main.c").is_file());
     assert!(dir.join("conjure.kdl").is_file());
@@ -129,6 +130,7 @@ mod tests {
       },
     )
     .unwrap();
+
     assert_eq!(
       std::fs::read_to_string(dir.join("src/main.c")).unwrap(),
       kept
@@ -144,6 +146,7 @@ mod tests {
       }),
       ..Default::default()
     };
+
     make_proj(&dir, cpp23).unwrap();
     let src = std::fs::read_to_string(dir.join("src/main.cpp")).unwrap();
     assert!(src.contains("import std;"));
@@ -158,6 +161,7 @@ mod tests {
       }),
       ..Default::default()
     };
+
     make_proj(&dir, cpp17).unwrap();
     let src = std::fs::read_to_string(dir.join("src/main.cpp")).unwrap();
     assert!(src.contains("#include <iostream>"));

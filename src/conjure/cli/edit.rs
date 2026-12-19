@@ -177,9 +177,11 @@ fn restore_quotes(original: &str, out: &str) -> String {
         }
       }
     }
+
     res.push_str(&tokens.join(" "));
     res.push('\n');
   }
+
   res
 }
 
@@ -187,9 +189,11 @@ fn restore_quotes(original: &str, out: &str) -> String {
 fn save_edit(text: &str, doc: &mut kdl::KdlDocument) -> Result<()> {
   let cfg = FormatConfigBuilder::new().indent("  ").build();
   doc.autoformat_config(&cfg);
+
   let out = fix_braces(&doc.to_string());
   std::fs::write("conjure.kdl", restore_quotes(text, &out))
     .into_diagnostic()?;
+
   Ok(())
 }
 

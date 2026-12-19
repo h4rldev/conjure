@@ -64,6 +64,7 @@ impl Style {
   pub fn detect(progress: bool) -> Self {
     let term = std::io::stderr().is_terminal();
     let plain_env = plain_env();
+
     Self {
       color: term && !plain_env,
       plain: !progress || plain_env || !term,
@@ -108,6 +109,7 @@ impl TestRow {
       "failed" => state.red().to_string(),
       other => other.to_string(),
     };
+
     self.pb.set_message(format!(
       "{}{:width$} {state}",
       self.indent,
@@ -124,6 +126,7 @@ impl TestRow {
     } else {
       name.bold().to_string()
     };
+
     let line = mark(
       self.style,
       Some(status),
@@ -153,6 +156,7 @@ impl TestRow {
       Some(status),
       &format!("{name} ({})", elapsed(self.style, self.pb.elapsed())),
     );
+
     eprintln!("{line}");
   }
 }
@@ -183,6 +187,7 @@ impl RunOutcome {
         ..Self::default()
       }
     }
+
     #[cfg(not(unix))]
     {
       Self {
@@ -205,12 +210,15 @@ impl RunOutcome {
     if let Some(err) = &self.spawn_error {
       return format!("could not start: {err}");
     }
+
     if self.timed_out {
       return "timed out".to_string();
     }
+
     if let Some(signal) = self.signal {
       return format!("killed by signal {signal}");
     }
+
     match self.code {
       Some(code) => format!("exit status {code}"),
       None => "no exit status".to_string(),
@@ -302,6 +310,7 @@ impl Ui {
         None,
         format!("(cd {} && {})", dir.display(), Self::joined(args)),
       )?;
+
       if self.verbose > 1 {
         for (k, v) in env {
           self.println(
@@ -322,6 +331,7 @@ impl Ui {
       .envs(env.iter().cloned())
       .stdout(Stdio::piped())
       .stderr(Stdio::piped());
+
     Ok(command)
   }
 
@@ -358,6 +368,7 @@ impl Ui {
             Some(tag) => format!("{tag}: {line}"),
             None => line,
           };
+
           mp.suspend(|| eprintln!("{line}"));
         }
       })
@@ -399,6 +410,7 @@ impl Ui {
           spawn_error: Some(e),
           ..Default::default()
         };
+
         return (outcome, String::new());
       }
     };
@@ -415,6 +427,7 @@ impl Ui {
           if read == 0 {
             break;
           }
+
           // Keep draining past the cap so the child never blocks on a full
           // pipe; only the head of the output is kept.
           let mut out = captured.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,6 +435,7 @@ impl Ui {
           if read > room {
             truncated.store(true, Ordering::Relaxed);
           }
+
           out.extend_from_slice(&chunk[..read.min(room)]);
         }
       })
@@ -444,11 +458,13 @@ impl Ui {
           break None;
         }
       }
+
       if timeout.is_some_and(|limit| started.elapsed() >= limit) {
         let _ = child.kill();
         timed_out = true;
         break child.wait().ok();
       }
+
       std::thread::sleep(Duration::from_millis(10));
     };
 
@@ -461,21 +477,24 @@ impl Ui {
         spawn_error: Some(e),
         ..Default::default()
       },
+
       (None, None) => RunOutcome {
         spawn_error: Some("could not reap the child".into()),
         ..Default::default()
       },
     };
-    outcome.timed_out = timed_out;
 
+    outcome.timed_out = timed_out;
     let mut output = {
       let out = captured.lock().unwrap_or_else(|e| e.into_inner());
       String::from_utf8_lossy(&out).into_owned()
     };
+
     if truncated.load(Ordering::Relaxed) {
       output
         .push_str(&format!("\n[output truncated at {CAPTURE_CAP} bytes]\n"));
     }
+
     (outcome, output)
   }
 
@@ -540,6 +559,7 @@ impl Ui {
         .unwrap()
         .tick_chars(SPIN_CHARS),
     );
+
     pb.set_message(format!("{}{}", self.indent(), msg.into()));
     pb
   }
@@ -566,6 +586,7 @@ impl Ui {
       .unwrap()
       .progress_chars("=> ").tick_chars(SPIN_CHARS),
     );
+
     pb.set_message(format!("{}{}", self.indent(), msg.into()));
     pb
   }
@@ -590,12 +611,14 @@ impl Ui {
       .progress_chars("=> ")
       .tick_chars(SPIN_CHARS),
     );
+
     pb.enable_steady_tick(Duration::from_millis(100));
     pb.set_message(format!(
       "{}{:<width$}",
       self.indent(),
       format!("Fetching {name}")
     ));
+
     pb
   }
 
@@ -606,6 +629,7 @@ impl Ui {
       Some(status),
       &format!("{}{header}", self.indent()),
     );
+
     let line = format!("{line} ({})", elapsed(self.style, pb.elapsed()));
 
     // In plain mode the bar is hidden, so this line is the step's only trace.
@@ -668,6 +692,7 @@ impl Ui {
     if outcome.success(0) {
       return Ok(());
     }
+
     let joined = Self::joined(args);
     let inner = miette::miette!(
       help = "Check the output above for more information",
@@ -675,6 +700,7 @@ impl Ui {
       dir.display(),
       outcome.describe()
     );
+
     Err(inner.wrap_err(format!("Failed to run `{joined}`")))
   }
 
@@ -693,6 +719,7 @@ impl Ui {
     } else {
       StepStatus::Failure
     };
+
     self.finish(&pb, &status, &header);
     result
   }
@@ -710,11 +737,13 @@ impl Ui {
     let result = commands
       .iter()
       .try_for_each(|(dir, args)| self.exec_env(dir, args, env));
+
     let status = if result.is_ok() {
       StepStatus::Success
     } else {
       StepStatus::Failure
     };
+
     self.finish(&pb, &status, &header);
     result
   }
@@ -734,8 +763,8 @@ impl Ui {
     } else {
       StepStatus::Failure
     };
-    self.finish(&pb, &status, &header);
 
+    self.finish(&pb, &status, &header);
     result
   }
 
@@ -815,6 +844,7 @@ pub fn elapsed(style: Style, d: Duration) -> String {
     s if s >= 60 => format!("{}m", s / 60),
     s => format!("{s}s"),
   };
+
   if style.color {
     text.dimmed().to_string()
   } else {
@@ -830,6 +860,7 @@ fn plain_tick() -> bool {
   if last.is_some_and(|t| now.duration_since(t) < PLAIN_TICK) {
     return false;
   }
+
   *last = Some(now);
   true
 }
@@ -838,14 +869,17 @@ pub fn mark(style: Style, status: Option<&StepStatus>, msg: &str) -> String {
   let Some(status) = status else {
     return msg.to_string();
   };
+
   let glyph = match status {
     StepStatus::Success => "✓",
     StepStatus::Failure => "✗",
     StepStatus::Info => "ℹ",
   };
+
   if !style.color {
     return format!("{glyph} {msg}");
   }
+
   match status {
     StepStatus::Success => format!("{} {msg}", glyph.green().bold()),
     StepStatus::Failure => format!("{} {msg}", glyph.red().bold()),
@@ -926,7 +960,6 @@ mod tests {
     };
 
     row.state("building");
-
     assert_eq!(row.pb.message(), "  unit   building");
   }
 

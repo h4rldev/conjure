@@ -77,10 +77,12 @@ fn located(what: &str, text: &str, d: &KdlDiagnostic) -> Report {
       help = help.clone(),
       "Failed to parse {what}: {message}"
     ),
+
     None => {
       miette::miette!(labels = labels, "Failed to parse {what}: {message}")
     }
   };
+
   report.with_source_code(text.to_string())
 }
 

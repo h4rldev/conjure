@@ -120,6 +120,26 @@ fn is_static_flag(f: &str) -> bool {
   matches!(f, "-static" | "-Wl,-static")
 }
 
+/// The package name in a requirement such as `"zlib >= 1.0"`.
+fn requirement_name(req: &str) -> &str {
+  req
+    .split(|c: char| c.is_whitespace() || "<>=!".contains(c))
+    .next()
+    .unwrap_or(req)
+}
+
+/// Remove exact repeats while keeping first-seen order.
+fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
+  let mut out = Vec::new();
+  for item in items {
+    if !out.contains(&item) {
+      out.push(item);
+    }
+  }
+
+  out
+}
+
 /// Write the library's pkg-config file under `<libdir>/pkgconfig/`, anchored to
 /// `${pcfiledir}` so the tree stays valid when moved.
 fn write_pkg_config(
@@ -145,12 +165,14 @@ fn write_pkg_config(
         .strip_prefix(root)
         .map(|p| p.components().count())
         .unwrap_or(0);
+
       let prefix = format!("${{pcfiledir}}/{}", "../".repeat(depth));
       let prefix = prefix.trim_end_matches('/').to_string();
       let line = match libdir.strip_prefix(root) {
         Ok(rel) => format!("libdir=${{prefix}}/{}", rel.display()),
         Err(_) => format!("libdir={}", libdir.display()),
       };
+
       (prefix, line)
     }
   };
@@ -166,6 +188,7 @@ fn write_pkg_config(
       .or(project.description.as_deref())
       .unwrap_or(project.name.as_str())
   ));
+
   out.push_str(&format!(
     "Version: {}\n",
     pc.and_then(|o| o.version.as_deref())
@@ -173,60 +196,103 @@ fn write_pkg_config(
       .unwrap_or("0.0.0")
   ));
 
+  if let Some(url) = pc.and_then(|o| o.url.as_deref()) {
+    out.push_str(&format!("URL: {url}\n"));
+  }
+
   let include = project
     .compile
     .as_ref()
     .and_then(|c| c.include.as_ref())
     .map(Flags::list)
     .unwrap_or_default();
-  if !include.is_empty() {
-    let cflags: Vec<String> = include
-      .iter()
-      .map(|inc| {
-        let p = Path::new(inc);
-        match p.strip_prefix(root) {
-          Ok(rel) => format!("-I${{prefix}}/{}", rel.display()),
-          Err(_) if p.is_absolute() => format!("-I{}", p.display()),
-          Err(_) => format!("-I${{prefix}}/{inc}"),
-        }
-      })
-      .collect();
+
+  let mut cflags: Vec<String> = include
+    .iter()
+    .map(|inc| {
+      let p = Path::new(inc);
+      match p.strip_prefix(root) {
+        Ok(rel) => format!("-I${{prefix}}/{}", rel.display()),
+        Err(_) if p.is_absolute() => format!("-I{}", p.display()),
+        Err(_) => format!("-I${{prefix}}/{inc}"),
+      }
+    })
+    .collect();
+
+  if let Some(extra) = pc.and_then(|o| o.cflags.as_ref()) {
+    cflags.extend(extra.iter().cloned());
+  }
+
+  if !cflags.is_empty() {
     out.push_str(&format!("Cflags: {}\n", cflags.join(" ")));
   }
 
-  out.push_str(&format!("Libs: -L${{libdir}} -l{artifact}\n"));
+  let mut libs = vec!["-L${libdir}".to_string(), format!("-l{artifact}")];
+  if let Some(extra) = pc.and_then(|o| o.libs.as_ref()) {
+    libs.extend(extra.iter().cloned());
+  }
+
+  out.push_str(&format!("Libs: {}\n", libs.join(" ")));
+
+  let public: Vec<String> =
+    unique(pc.and_then(|o| o.requires.clone()).unwrap_or_default());
 
   // Packages that ship .pc files are referenced by name so pkg-config resolves
   // them (and their closure); their flattened -l tokens in `extra_libs` are
-  // dropped in that case.
-  let mut requires: Vec<String> =
-    pc.and_then(|o| o.requires.clone()).unwrap_or_default();
-  if let Some(deps) = &project.dependencies {
-    requires.extend(
-      deps
-        .values()
-        .filter_map(|d| d.pkg_config.as_ref())
-        .flatten()
-        .cloned(),
-    );
-  }
-
+  // dropped whenever there are inferred package requirements, public or
+  // private.
+  let mut inferred: Vec<String> = Vec::new();
   if let Some(pkgs) =
     project.compile.as_ref().and_then(|c| c.pkg_config.as_ref())
   {
-    requires.extend(pkgs.iter().cloned());
+    inferred.extend(pkgs.iter().cloned());
   }
 
-  requires.sort();
-  requires.dedup();
-  if !requires.is_empty() {
-    out.push_str(&format!("Requires.private: {}\n", requires.join(" ")));
+  if let Some(deps) = &project.dependencies {
+    let mut names: Vec<&str> = deps.keys().map(String::as_str).collect();
+    names.sort();
+
+    for name in names {
+      if let Some(pkgs) = deps.get(name).and_then(|d| d.pkg_config.as_ref()) {
+        inferred.extend(pkgs.iter().cloned());
+      }
+    }
+  }
+
+  let has_pkg_config = !inferred.is_empty();
+  let private_reqs: Vec<String> = unique(
+    pc.and_then(|o| o.requires_private.clone())
+      .unwrap_or_default()
+      .into_iter()
+      .chain(inferred),
+  )
+  .into_iter()
+  .filter(|req| {
+    let name = requirement_name(req);
+    !public.iter().any(|p| requirement_name(p) == name)
+  })
+  .collect();
+
+  if !public.is_empty() {
+    out.push_str(&format!("Requires: {}\n", public.join(" ")));
+  }
+
+  if !private_reqs.is_empty() {
+    out.push_str(&format!("Requires.private: {}\n", private_reqs.join(" ")));
+  }
+
+  if let Some(conflicts) = pc.and_then(|o| o.conflicts.clone()) {
+    let conflicts = unique(conflicts);
+    if !conflicts.is_empty() {
+      out.push_str(&format!("Conflicts: {}\n", conflicts.join(" ")));
+    }
   }
 
   let mut private: Vec<String> = vec![];
-  if requires.is_empty() {
+  if !has_pkg_config {
     private.extend(inputs.extra_libs.iter().cloned());
   }
+
   private.extend(
     inputs
       .ld_flags
@@ -234,7 +300,12 @@ fn write_pkg_config(
       .filter(|f| deps::is_link_flag(f))
       .cloned(),
   );
+
   private.extend(inputs.libs.iter().map(|p| p.display().to_string()));
+  if let Some(extra) = pc.and_then(|o| o.libs_private.as_ref()) {
+    private.extend(extra.iter().cloned());
+  }
+
   if !private.is_empty() {
     out.push_str(&format!("Libs.private: {}\n", private.join(" ")));
   }
@@ -265,6 +336,7 @@ fn driver_argv(
     flags,
     out,
   };
+
   tc.driver_link_args(&job)
 }
 
@@ -279,12 +351,15 @@ fn link_plan(
     Some(l) if l.chars().any(char::is_whitespace) => Ok(LinkPlan::Driver {
       prefix: split_ws(l),
     }),
+
     Some(l) => Ok(LinkPlan::Raw {
       program: l.to_string(),
     }),
+
     None if driver_only => Ok(LinkPlan::Driver {
       prefix: tc.cc.clone(),
     }),
+
     None => {
       let program = tc.default_linker()?;
       // Cygwin gcc prints a POSIX linker path a native PE can't spawn; the
@@ -295,6 +370,7 @@ fn link_plan(
           prefix: tc.cc.clone(),
         });
       }
+
       Ok(LinkPlan::Raw { program })
     }
   }
@@ -351,7 +427,6 @@ fn run_link(
 
   match link_plan(spec.tc, configured, driver_only)? {
     LinkPlan::Driver { prefix } => run_driver(spec, inputs, flags, &prefix)?,
-
     LinkPlan::Raw { program } => {
       let explicit = configured.is_some();
       let job = toolchain::LinkJob {
@@ -367,6 +442,7 @@ fn run_link(
         flags,
         out: spec.out,
       };
+
       match spec.tc.raw_link_args(&job) {
         Ok(argv) => {
           match try_raw_link(spec.ui, spec.dir, &argv, spec.tc.env()) {
@@ -378,8 +454,10 @@ fn run_link(
                   "Raw link with {program} failed; using the compiler driver"
                 ),
               )?;
+
               run_driver(spec, inputs, flags, &spec.tc.cc)?;
             }
+
             // Only an explicitly configured linker surfaces its own failure;
             // an unconfigured one degrades to the driver.
             Err(e) if explicit => return Err(e),
@@ -387,17 +465,20 @@ fn run_link(
               spec.ui.println(
               Some(&StepStatus::Info),
               format!("Raw linker {program} is unavailable; using the compiler driver"),
-            )?;
+              )?;
+
               run_driver(spec, inputs, flags, &spec.tc.cc)?;
             }
           }
         }
+
         Err(e) if explicit => return Err(e),
         Err(_) => {
           spec.ui.println(
             Some(&StepStatus::Info),
             format!("Linker closure probe failed for {program}; using the compiler driver"),
           )?;
+
           run_driver(spec, inputs, flags, &spec.tc.cc)?;
         }
       }
@@ -425,8 +506,8 @@ fn link_binary(
       .filter(|f| is_static_flag(f))
       .cloned()
       .collect();
-    flags.retain(|f| !is_static_flag(f));
 
+    flags.retain(|f| !is_static_flag(f));
     if !removed.is_empty() {
       ui.println(
         Some(&StepStatus::Info),
@@ -445,6 +526,7 @@ fn link_binary(
     .strip_prefix(target.dir)
     .unwrap_or(target.out)
     .to_string_lossy();
+
   let spec = LinkSpec {
     ui,
     tc,
@@ -453,6 +535,7 @@ fn link_binary(
     what: target.out.display().to_string(),
     kind: LinkKind::Binary { is_static },
   };
+
   let configured = inputs
     .compile
     .linker
@@ -460,7 +543,6 @@ fn link_binary(
     .filter(|s| !s.trim().is_empty());
 
   run_link(&spec, inputs, &flags, configured)?;
-
   if target.symlink {
     symlink_bin(
       target.out,
@@ -482,6 +564,7 @@ fn link_shared(
     .strip_prefix(target.dir)
     .unwrap_or(target.out)
     .to_string_lossy();
+
   let spec = LinkSpec {
     ui,
     tc,
@@ -490,6 +573,7 @@ fn link_shared(
     what: target.out.display().to_string(),
     kind: LinkKind::Shared,
   };
+
   let configured = inputs
     .compile
     .linker
@@ -528,10 +612,12 @@ pub fn binary_path(
   if let Some(name) = output.and_then(|o| o.name.as_deref()) {
     return root.join(bin).join(name);
   }
+
   let mut out_dir = root.join(bin);
   if scoped {
     out_dir = out_dir.join(&project.name);
   }
+
   let mut out_dir = out_dir.join(profile_name);
   if let Some(target) = target_segment(project) {
     out_dir.push(target);
@@ -554,8 +640,8 @@ pub fn library_path(
   if let Some(name) = output.and_then(|o| o.name.as_deref()) {
     return root.join(lib_dir).join(name);
   }
-  let mut out_dir = root.join(lib_dir);
 
+  let mut out_dir = root.join(lib_dir);
   if scoped {
     out_dir = out_dir.join(&project.name);
   }
@@ -564,6 +650,7 @@ pub fn library_path(
   if let Some(target) = target_segment(project) {
     out_dir.push(target);
   }
+
   if project.is_library() {
     if project.want_static() {
       out_dir.join(
@@ -613,6 +700,7 @@ pub fn produce(
     if project.want_static() {
       let lib = library_path(project, root, profile_name, scoped);
       fs::create_dir_all(lib.parent().unwrap()).into_diagnostic()?;
+
       let rel_lib = lib.strip_prefix(dir).unwrap_or(&lib);
       let rel = rel_lib.to_string_lossy();
       let objects: Vec<&str> =
@@ -625,6 +713,7 @@ pub fn produce(
           tc.env(),
         )?;
       }
+
       ui.println(
         Some(&StepStatus::Success),
         format!(
@@ -651,6 +740,7 @@ pub fn produce(
         },
         inputs,
       )?;
+
       ui.println(
         Some(&StepStatus::Success),
         format!(
@@ -713,6 +803,7 @@ mod tests {
     },
     binary_file_name, library_path, shared_file_name,
   };
+
   use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -928,7 +1019,6 @@ mod tests {
     let root = Path::new("/root");
     let unscoped = library_path(&project, root, "default", false);
     let scoped = library_path(&project, root, "default", true);
-
     assert_eq!(
       unscoped,
       root
@@ -970,6 +1060,7 @@ mod tests {
       ty: ProjectType::Library,
       ..Default::default()
     };
+
     project.output = Some(Output {
       lib: Some("priv".into()),
       name: Some("errm_http_magic_nif.so".into()),

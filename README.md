@@ -33,7 +33,8 @@ replacing them.
   symbols without `__declspec(dllexport)`.
 - `compile_commands.json` generation for clangd.
 - pkg-config file (`.pc`) generation for libraries, relocatable and on by
-  default (`generate_pc #false` to disable).
+  default (`generate_pc #false` to disable), with public/private `Cflags`,
+  `Libs`, `Requires`, `Conflicts`, and `URL` metadata.
 - pkg-config inputs: `compile.pkg_config` resolves project and dependency
   packages into compiler and linker flags.
 - Test targets (`tests { ... }`) built by `conjure test` in parallel; each
@@ -75,6 +76,10 @@ conjure update [name]            # re-fetch and re-pin dependencies
 conjure build                    # build
 conjure build -p release         # build a profile
 conjure as release build         # run a command under a profile
+conjure profiles                 # list profiles and their inheritance
+conjure profiles release         # show effective settings for a profile
+conjure tests                    # list available tests
+conjure tests -p release         # list tests under a profile
 conjure compile-commands         # write compile_commands.json for clangd
 conjure test                     # build and run all test targets
 conjure test unit                # build and run one test target
@@ -220,7 +225,39 @@ siblings {
 
 `conjure build --no-siblings` builds only the root project.
 
+### pkg-config files
+
+A library writes `<libdir>/pkgconfig/<artifact>.pc`. By default it is
+relocatable through `${pcfiledir}`, lists include directories in `Cflags`,
+writes `-L${libdir} -l<artifact>` in `Libs`, and infers dependency or
+`compile.pkg_config` packages into `Requires.private`. `generate_pc` overrides
+the metadata and adds explicit public or private entries field by field:
+
+```kdl
+generate_pc {
+  prefix "/opt/greet"          // pins libdir to ${prefix}/lib
+  url "https://example.invalid/greet"
+  cflags "-DHTILS_THREAD_SAFE" // appended after include flags
+  requires "dep >= 1.0"        // public Requires
+  requires_private "zlib"      // added to inferred Requires.private
+  conflicts "olddep < 2"
+  libs "-pthread"              // appended to Libs
+  libs_private "-lm"           // appended to Libs.private
+}
+```
+
+List fields merge over profiles in declaration order with exact duplicates
+removed; scalars override. Each entry is emitted verbatim, joined by spaces:
+Conjure does not shell-split or quote it, so flags containing spaces are not
+supported (dependency constraints like `dep >= 1.0` are parsed by pkg-config
+itself). `requires_private` is the renamed form of the old private `requires`
+option; `requires` is now the public `Requires` field. A package named in
+`requires` is omitted from `Requires.private` even if an inferred
+`pkg_config` input or `requires_private` also names it. `generate_pc #false`
+disables the file, including in a profile layered over base options.
+
 ## Runtime dependencies
+
 - A C/C++ compiler: any GCC-cli-compatible compiler, or MSVC cl on Windows.
 - pkg-config (optional): resolves pkg_config entries in a manifest.
 - The build tool a dependency declares (Make, CMake, etc.), if any.

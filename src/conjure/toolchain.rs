@@ -48,9 +48,11 @@ pub trait Driver {
   fn compile_tail(&self, src: &str, obj: &str) -> Vec<String>;
   fn pic_flag(&self) -> Option<String>;
   fn arch_flags(&self) -> Vec<String>;
+
   /// Flags that select `target` in this driver's dialect, validating that the
   /// driver and `tool` can build for it at all.
   fn target_flags(&self, target: &str, tool: &str) -> Result<Vec<String>>;
+
   /// Flags that point this driver at `sysroot`.
   fn sysroot_flags(&self, sysroot: &str) -> Result<Vec<String>>;
 
@@ -79,9 +81,11 @@ pub trait Driver {
     objects: &[PathBuf],
     out: &Path,
   ) -> Result<Vec<String>>;
+
   /// The transient depfile for `obj` and the flags that make the compiler write
   /// it (this object's header dependencies).
   fn depfile(&self, obj: &str) -> (String, Vec<String>);
+
   /// Parse a depfile's text into the file paths it names.
   fn parse_depfile(&self, text: &str) -> Vec<PathBuf>;
 
@@ -110,6 +114,7 @@ fn words(line: &str) -> Vec<String> {
           cur.push(n);
         }
       }
+
       Some(_) => cur.push(c),
       None if c == '"' || c == '\'' => quote = Some(c),
       None if c == '\\' => {
@@ -117,11 +122,13 @@ fn words(line: &str) -> Vec<String> {
           cur.push(n);
         }
       }
+
       None if c.is_whitespace() => {
         if !cur.is_empty() {
           out.push(std::mem::take(&mut cur));
         }
       }
+
       None => cur.push(c),
     }
   }
@@ -171,8 +178,8 @@ fn parse_link_line(text: &str) -> Result<(Vec<String>, Vec<String>)> {
   let mut toks = link_line.ok_or_else(|| {
     miette::miette!("No linker invocation found in `-###` output")
   })?;
-  toks.remove(0);
 
+  toks.remove(0);
   let mut i = 0;
   while i < toks.len() {
     if matches!(
@@ -196,6 +203,7 @@ fn parse_link_line(text: &str) -> Result<(Vec<String>, Vec<String>)> {
   let anchor = toks.iter().position(|t| t == "/dev/null").ok_or_else(|| {
     miette::miette!("Failed to locate the input anchor in `-###` output")
   })?;
+
   let suffix = toks.split_off(anchor + 1);
   toks.remove(anchor);
   Ok((toks, suffix))
@@ -223,6 +231,7 @@ impl Gnu {
         out.push(t.clone()); // linker-native: -l, -L, -z, --as-needed, ...
       }
     }
+
     out
   }
 }
@@ -310,6 +319,7 @@ impl Driver for Gnu {
         .iter()
         .filter_map(|p| p.to_str().map(String::from)),
     );
+
     argv.extend(job.libs.iter().filter_map(|p| p.to_str().map(String::from)));
     argv.extend(job.extra_libs.iter().cloned());
     argv.extend(job.flags.iter().cloned());
@@ -344,6 +354,7 @@ impl Driver for Gnu {
           .collect(),
       );
     }
+
     match f {
       "-pthread" => Some(vec!["-lpthread".into()]),
       "-rdynamic" => Some(vec!["-export-dynamic".into()]),
@@ -387,6 +398,7 @@ impl Driver for Gnu {
       .arg("-print-prog-name=ld")
       .output()
       .into_diagnostic()?;
+
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
   }
 
@@ -400,7 +412,6 @@ impl Driver for Gnu {
     };
 
     let (prefix, suffix) = self.probe_closure(cc, mode)?;
-
     let mut argv = vec![job.prefix[0].clone()]; // the linker program
     argv.extend(prefix.iter().cloned());
     argv.extend(
@@ -409,12 +420,14 @@ impl Driver for Gnu {
         .iter()
         .filter_map(|p| p.to_str().map(String::from)),
     );
+
     argv.extend(job.libs.iter().filter_map(|p| p.to_str().map(String::from)));
     argv.extend(self.translated(job.extra_libs));
     argv.extend(self.translated(job.flags));
     argv.extend(suffix.iter().cloned());
     argv.push("-o".into());
     argv.push(job.out.to_string());
+
     Ok(argv)
   }
 
@@ -441,6 +454,7 @@ impl Driver for Gnu {
       .or_else(|| joined.split_once(':'))
       .map(|(_, d)| d)
       .unwrap_or("");
+
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = deps.chars().peekable();
@@ -456,9 +470,11 @@ impl Driver for Gnu {
         cur.push(c);
       }
     }
+
     if !cur.is_empty() {
       out.push(PathBuf::from(cur));
     }
+
     out
   }
 
@@ -556,6 +572,7 @@ fn detect_msvc_env(arch: Arch) -> Option<Vec<(OsString, OsString)>> {
       "Conjure: Ran cmd /c vcvarsall.bat {target} && set in {}",
       build_dir.display()
     );
+
     eprintln!("Conjure: MSVC install = {install}");
     eprintln!("Conjure: {} env vars captured", vars.len());
     if let Some((_, path)) =
@@ -582,12 +599,14 @@ fn msvc_env(arch: Arch) -> &'static [(OsString, OsString)] {
   } else {
     arch
   };
+
   let slot = match arch {
     Arch::X86_64 => 0,
     Arch::X86 => 1,
     Arch::Arm64 => 2,
     Arch::Native => unreachable!(),
   };
+
   ENVS[slot].get_or_init(|| {
     let env = detect_msvc_env(arch);
     if env.is_none() {
@@ -642,8 +661,10 @@ fn parse_export_symbols(text: &str, arch: Arch) -> Vec<(String, bool)> {
     {
       continue;
     }
+
     out.push((name, !fields.contains(&"()")));
   }
+
   out
 }
 
@@ -654,11 +675,13 @@ fn export_def(symbols: &[(String, bool)]) -> String {
       out.push_str(&format!("\t{name} DATA\n"));
     }
   }
+
   for (name, data) in symbols {
     if !*data {
       out.push_str(&format!("\t{name}\n"));
     }
   }
+
   out
 }
 
@@ -685,6 +708,7 @@ impl Driver for Microsoft {
     if matches!(language, Language::Cpp) {
       flags.push("/EHsc".into());
     }
+
     flags
   }
 
@@ -707,6 +731,7 @@ impl Driver for Microsoft {
         "Set `arch` to the MSVC machine you need; MSVC builds Windows only",
       "`target \"{target}\"` does not match the MSVC toolchain"
     );
+
     Ok(Vec::new())
   }
 
@@ -742,6 +767,7 @@ impl Driver for Microsoft {
         .iter()
         .filter_map(|p| p.to_str().map(String::from)),
     );
+
     argv.extend(job.libs.iter().filter_map(|p| p.to_str().map(String::from)));
     argv.extend(job.extra_libs.iter().cloned());
     argv.push(format!("/Fe:{}", job.out));
@@ -751,12 +777,14 @@ impl Driver for Microsoft {
       .cloned()
       .partition(|f| self.is_driver_flag(f));
     argv.extend(driver_flags);
+
     let implib = job.shared.then(|| {
       Path::new(job.out)
         .with_extension("lib")
         .display()
         .to_string()
     });
+
     if implib.is_some() || !job.flags.is_empty() {
       argv.push("/link".into());
       if let Some(implib) = implib {
@@ -804,12 +832,14 @@ impl Driver for Microsoft {
     if job.shared {
       argv.push("/DLL".into());
     }
+
     argv.extend(
       job
         .objects
         .iter()
         .filter_map(|p| p.to_str().map(String::from)),
     );
+
     argv.extend(job.libs.iter().filter_map(|p| p.to_str().map(String::from)));
     argv.extend(job.extra_libs.iter().cloned());
     argv.push(format!("/OUT:{}", job.out));
@@ -819,6 +849,7 @@ impl Driver for Microsoft {
         Path::new(job.out).with_extension("lib").display()
       ));
     }
+
     argv.extend(job.flags.iter().cloned());
     Ok(argv)
   }
@@ -841,6 +872,7 @@ impl Driver for Microsoft {
         .wrap_err_with(|| {
           format!("Failed to run dumpbin on {}", object.display())
         })?;
+
       if !output.status.success() {
         return Err(miette::miette!(
           "dumpbin failed on {}: {}",
@@ -848,14 +880,17 @@ impl Driver for Microsoft {
           String::from_utf8_lossy(&output.stderr).trim()
         ));
       }
+
       symbols.extend(parse_export_symbols(
         &String::from_utf8_lossy(&output.stdout),
         self.arch,
       ));
     }
+
     if symbols.is_empty() {
       return Ok(Vec::new());
     }
+
     symbols.sort_by(|a, b| a.0.cmp(&b.0));
     symbols.dedup_by(|a, b| a.0 == b.0);
 
@@ -865,9 +900,11 @@ impl Driver for Microsoft {
     } else {
       dir.join(&def)
     };
+
     fs::write(&path, export_def(&symbols))
       .into_diagnostic()
       .wrap_err_with(|| format!("Failed to write {}", path.display()))?;
+
     Ok(vec![format!("/DEF:{}", def.display())])
   }
 
@@ -880,12 +917,14 @@ impl Driver for Microsoft {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
       return Vec::new();
     };
+
     let data = &v["Data"];
     let mut out: Vec<PathBuf> = data["Source"]
       .as_str()
       .map(PathBuf::from)
       .into_iter()
       .collect();
+
     if let Some(includes) = data["Includes"].as_array() {
       out.extend(
         includes
@@ -894,12 +933,14 @@ impl Driver for Microsoft {
           .map(PathBuf::from),
       );
     }
+
     out
   }
 
   fn static_archive_name(&self, base: &str) -> String {
     format!("{base}.lib")
   }
+
   fn archive(&self, out: &str, objects: &[&str]) -> Vec<(String, Vec<String>)> {
     let mut args =
       vec!["lib.exe".into(), "/nologo".into(), format!("/OUT:{out}")];
@@ -1016,6 +1057,7 @@ fn real_tool(argv: &[String]) -> &str {
   if matches!(name, "ccache" | "sccache" | "distcc" | "icecc") {
     name = argv.get(1).map(String::as_str).unwrap_or("cc");
   }
+
   name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
@@ -1110,6 +1152,7 @@ pub fn resolve(compile: &Compile, language: &Language) -> Result<Toolchain> {
       } else {
         None
       };
+
       if let Some(given) = given {
         miette::ensure!(
           given == target,
@@ -1137,6 +1180,7 @@ mod tests {
     driver_for, export_def, parse_export_symbols, parse_link_line, parse_set,
     real_tool, resolve, words,
   };
+
   use std::path::PathBuf;
 
   #[cfg(windows)]
@@ -1148,6 +1192,7 @@ mod tests {
       words("-a \"b c\" 'd e' f\\ g"),
       vec!["-a", "b c", "d e", "f g"]
     );
+
     assert_eq!(words("plain"), vec!["plain"]);
     assert_eq!(words(""), Vec::<String>::new());
   }
@@ -1174,6 +1219,7 @@ gcc version 15.3.0\n\
         "-lc",
       ]
     );
+
     assert_eq!(suffix, vec!["-lgcc", "/lib64/crtendS.o", "/lib64/crtn.o"]);
   }
 
@@ -1185,15 +1231,18 @@ gcc version 15.3.0\n\
 00C 00000000 UNDEF  notype ()    External     | imported
 00D 00000000 SECT5  notype ()    External     | ??_Gfoo@@YAXXZ
 ";
+
     assert_eq!(
       parse_export_symbols(text, Arch::X86_64),
       vec![("global".into(), true), ("func".into(), false)]
     );
+
     let x86 = "\
 00A 00000000 SECT3  notype ()    External     | _func
 00B 00000000 SECT3  notype ()    External     | _stdcall@8
 00C 00000000 SECT4  notype       External     | _data
 ";
+
     assert_eq!(
       parse_export_symbols(x86, Arch::X86),
       vec![
@@ -1214,6 +1263,7 @@ gcc version 15.3.0\n\
   fn gnu_archive_is_ar_plus_ranlib() {
     let tc = Toolchain::gnu(vec!["gcc".into()]);
     assert_eq!(tc.static_archive_name("x"), "libx.a");
+
     let steps = tc.archive("libx.a", &["a.o", "b.o"]);
     assert_eq!(steps[0].0, "Archiving");
     assert_eq!(steps[0].1, vec!["ar", "rcs", "libx.a", "a.o", "b.o"]);
@@ -1224,6 +1274,7 @@ gcc version 15.3.0\n\
   fn microsoft_archive_uses_lib_exe() {
     let tc = Toolchain::microsoft(vec!["cl".into()]);
     assert_eq!(tc.static_archive_name("x"), "x.lib");
+
     let steps = tc.archive("x.lib", &["a.obj"]);
     assert_eq!(steps.len(), 1);
     assert_eq!(
@@ -1255,6 +1306,7 @@ gcc version 15.3.0\n\
         .unwrap(),
       "link.exe"
     );
+
     assert_eq!(
       Toolchain::microsoft(vec!["clang-cl".into()])
         .default_linker()
@@ -1269,6 +1321,7 @@ gcc version 15.3.0\n\
       cc: vec!["gcc".into()],
       driver: Box::new(Gnu { arch }),
     };
+
     assert_eq!(tc(Arch::X86).arch_flags(), vec!["-m32"]);
     assert_eq!(tc(Arch::X86_64).arch_flags(), vec!["-m64"]);
     assert!(tc(Arch::Native).arch_flags().is_empty());
@@ -1281,6 +1334,7 @@ gcc version 15.3.0\n\
       cc: vec!["cl".into()],
       driver: Box::new(Microsoft { arch: Arch::X86 }),
     };
+
     assert!(tc.arch_flags().is_empty());
   }
 
@@ -1307,6 +1361,7 @@ gcc version 15.3.0\n\
     let line = "collect2 --eh-frame-hdr -m elf_x86_64 -o /dev/null \
                 -plugin /x/plugin.so -plugin-opt=-pass-through=-lgcc \
                 /dev/null -lc -lgcc";
+
     let (prefix, suffix) = parse_link_line(line).unwrap();
     assert_eq!(prefix, vec!["--eh-frame-hdr", "-m", "elf_x86_64"]);
     assert_eq!(suffix, vec!["-lc", "-lgcc"]);
@@ -1331,6 +1386,7 @@ gcc version 15.3.0\n\
       m.compile_tail("a.c", "a.obj"),
       vec!["/c", "a.c", "/Fo:a.obj"]
     );
+
     assert_eq!(m.pic_flag(), None);
     assert!(m.arch_flags().is_empty());
     assert_eq!(m.default_c_flags(&Language::Cpp), vec!["/nologo", "/EHsc"]);
@@ -1343,28 +1399,34 @@ gcc version 15.3.0\n\
       g.translate_flag("-Wl,-z,relro"),
       Some(vec!["-z".into(), "relro".into()])
     );
+
     assert_eq!(g.translate_flag("-pthread"), Some(vec!["-lpthread".into()]));
     assert_eq!(
       g.translate_flag("-rdynamic"),
       Some(vec!["-export-dynamic".into()])
     );
+
     assert_eq!(
       g.translate_flag("-m32"),
       Some(vec!["-m".into(), "elf_i386".into()])
     );
+
     assert_eq!(
       g.translate_flag("-m64"),
       Some(vec!["-m".into(), "elf_x86_64".into()])
     );
+
     assert_eq!(
       g.translate_flag("-mx32"),
       Some(vec!["-m".into(), "elf32_x86_64".into()])
     );
+
     assert_eq!(g.translate_flag("-Bstatic"), Some(vec!["-Bstatic".into()]));
     assert_eq!(
       g.translate_flag("-Bdynamic"),
       Some(vec!["-Bdynamic".into()])
     );
+
     assert_eq!(g.translate_flag("-lm"), None);
 
     assert!(!g.needs_driver("-Wl,x"));
@@ -1381,6 +1443,7 @@ gcc version 15.3.0\n\
       "-Wl,-z,relro".to_string(),
       "-lm".to_string(),
     ];
+
     assert_eq!(
       g.translated(&toks),
       vec!["--as-needed", "-z", "relro", "-lm"]
@@ -1406,6 +1469,7 @@ gcc version 15.3.0\n\
       flags: &flags,
       out: "prog",
     };
+
     assert_eq!(
       gnu(Arch::Native).driver_link_args(&job),
       vec!["gcc", "a.o", "./libx.a", "-lm", "-O2", "-o", "prog"]
@@ -1415,6 +1479,7 @@ gcc version 15.3.0\n\
       shared: true,
       ..job
     };
+
     let argv = gnu(Arch::Native).driver_link_args(&job);
     assert!(argv.iter().any(|a| a == "-shared" || a == "-dynamiclib"));
 
@@ -1428,6 +1493,7 @@ gcc version 15.3.0\n\
       flags: &flags,
       out: "prog",
     };
+
     let argv = gnu(Arch::Native).driver_link_args(&job);
     assert_eq!(argv.iter().filter(|a| *a == "-static").count(), 1);
 
@@ -1435,6 +1501,7 @@ gcc version 15.3.0\n\
       flags: &flags_static,
       ..job
     };
+
     let argv = gnu(Arch::Native).driver_link_args(&job);
     assert_eq!(argv.iter().filter(|a| *a == "-static").count(), 1);
   }
@@ -1458,10 +1525,12 @@ gcc version 15.3.0\n\
       flags: &flags,
       out: "prog.exe",
     };
+
     let argv = ms(Arch::X86_64).driver_link_args(&job);
     for want in ["/nologo", "/MT", "/Fe:prog.exe", "/link", "/DEBUG"] {
       assert!(argv.contains(&want.to_string()), "missing {want}");
     }
+
     assert!(!argv.contains(&"/LD".to_string()));
 
     let job = LinkJob {
@@ -1501,6 +1570,7 @@ gcc version 15.3.0\n\
       flags: &flags,
       out: "prog.exe",
     };
+
     let argv = tc.driver_link_args(&job);
     let index = |want: &str| argv.iter().position(|a| a == want).unwrap();
     assert!(index("/fsanitize=address") < index("/link"));
@@ -1513,6 +1583,7 @@ gcc version 15.3.0\n\
       flags: &driver_only,
       ..job
     });
+
     assert!(argv.contains(&"/link".to_string()));
   }
 
@@ -1528,12 +1599,14 @@ gcc version 15.3.0\n\
       cc: Some("clang-cl".into()),
       ..Default::default()
     };
+
     assert_eq!(resolve(&c, &Language::C).unwrap().obj_ext(), "obj");
 
     let c = Compile {
       cc: Some("ccache gcc".into()),
       ..Default::default()
     };
+
     let tc = resolve(&c, &Language::C).unwrap();
     assert_eq!(tc.cc, vec!["ccache", "gcc"]);
     assert_eq!(tc.obj_ext(), "o");

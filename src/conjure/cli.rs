@@ -12,17 +12,18 @@
 use super::{
   build, compile, git, lock, proj,
   proj_parse::{self, Project, slugify},
+  show,
   ui::{self, StepStatus, Style, Ui},
 };
+
 use clap::{
   Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
   builder::{Styles, styling::AnsiColor},
 };
+
 use miette::{IntoDiagnostic, Result};
 use std::{env, fs, path::Path};
-
 mod edit;
-
 use self::edit::{
   build_project, created_summary, dependency_exists, edit_dependencies,
   remove_dependency,
@@ -194,21 +195,27 @@ impl LocalOrRemote {
 struct NewArgs {
   /// Name of the project
   name: String,
+
   /// Language of the project
   #[arg(long, short = 'l', value_enum)]
   language: Option<Language>,
+
   /// Which C/C++ standard to use
   #[arg(long, short = 's')]
   standard: Option<String>,
+
   /// Compile type of the project
   #[arg(long = "type", value_enum)]
   ty: Option<TypeType>,
+
   /// Link type of the project
   #[arg(long, value_enum)]
   link: Option<LinkType>,
+
   /// Force the creation of the project
   #[arg(long)]
   force: bool,
+
   /// Target architecture
   #[arg(long, short = 'a', value_enum)]
   arch: Option<ArchType>,
@@ -219,21 +226,27 @@ struct InitArgs {
   /// Name of the project, if not provided, the current directory's name will be used
   #[arg(long, short = 'n')]
   name: Option<String>,
+
   /// Language of the project
   #[arg(long, short = 'l', value_enum)]
   language: Option<Language>,
+
   /// Which C/C++ standard to use
   #[arg(long, short = 's')]
   standard: Option<String>,
+
   /// Compile type of the project
   #[arg(long = "type", value_enum)]
   ty: Option<TypeType>,
+
   /// Link type of the project
   #[arg(long, value_enum)]
   link: Option<LinkType>,
+
   /// Force the creation of the project
   #[arg(long)]
   force: bool,
+
   /// Target architecture
   #[arg(long, short = 'a', value_enum)]
   arch: Option<ArchType>,
@@ -243,16 +256,21 @@ struct InitArgs {
 struct AddArgs {
   /// The type of dependency
   local_or_remote: LocalOrRemote,
+
   /// Path or URL of the dependency
   path_or_url: String,
+
   /// Build system to use for the dependency
   build: Option<BuildSystem>,
+
   /// Transport to use for getting the dependency
   #[arg(long, value_enum)]
   transport: Option<Transport>,
+
   /// Tag, branch, or commit to pin
   #[arg(long, short = 'r')]
   r#ref: Option<String>,
+
   /// Force the addition of the dependency
   #[arg(long)]
   force: bool,
@@ -275,11 +293,14 @@ struct BuildArgs {
   /// Build profile to use
   #[arg(long, short = 'p')]
   profile: Option<String>,
+
   /// Force a build even if nothing has changed
   #[arg(long, short = 'f')]
   force: bool,
+
   #[arg(long, short = 's')]
   no_siblings: bool,
+
   #[arg(long, short = 'j', alias = "jobs")]
   threads: Option<usize>,
 }
@@ -289,6 +310,7 @@ struct CompileCommandsArgs {
   /// Profile to use for making the compile_commands.json
   #[arg(long, short = 'p')]
   profile: Option<String>,
+
   /// Don't build siblings
   #[arg(long, short = 's')]
   no_siblings: bool,
@@ -306,18 +328,23 @@ struct AsArgs {
 struct TestArgs {
   /// Names of the tests to build and run (If empty, all tests)
   names: Vec<String>,
+
   /// Profile to use for building the tests
   #[arg(long, short = 'p')]
   profile: Option<String>,
+
   /// Threads to use for building the tests
   #[arg(long, short = 'j', alias = "jobs")]
   threads: Option<usize>,
+
   /// Build the tests without running them
   #[arg(long, alias = "build-only")]
   no_run: bool,
+
   /// Names of the tests to skip
   #[arg(long)]
   skip: Vec<String>,
+
   /// Threads to use for running the tests
   #[arg(long, default_value_t = 1)]
   test_threads: usize,
@@ -329,22 +356,33 @@ struct TestArgs {
 enum AsCommands {
   /// Create a new Conjure project
   New(NewArgs),
+
   /// Initialize a Conjure project in the current directory
   Init(InitArgs),
+
   /// Add a dependency to the project
   Add(AddArgs),
+
   /// Remove a dependency from the project
   #[command(alias = "remove")]
   Rm(RemoveArgs),
+
   /// Lock the project's dependencies
   Lock,
+
   /// Update the project's dependencies, and recache them.
   Update(UpdateArgs),
+
   /// Build the project
   Build(BuildArgs),
+
   /// Generate a compile_commands.json for clangd
   #[command(name = "compile-commands")]
   Compile(CompileCommandsArgs),
+
+  /// List available tests after applying the active profile and discovery
+  Tests,
+
   /// Build the project's tests and run them
   Test(TestArgs),
 }
@@ -353,24 +391,47 @@ enum AsCommands {
 enum Commands {
   /// Create a new Conjure project
   New(NewArgs),
+
   /// Initialize a Conjure project in the current directory
   Init(InitArgs),
+
   /// Add a dependency to the project
   Add(AddArgs),
+
   /// Remove a dependency from the project
   #[command(alias = "remove")]
   Rm(RemoveArgs),
+
   /// Lock the project's dependencies
   Lock,
+
   /// Update the project's dependencies, and recache them.
   Update(UpdateArgs),
+
   /// Build the project
   Build(BuildArgs),
+
   /// Generate a compile_commands.json for clangd
   #[command(name = "compile-commands")]
   Compile(CompileCommandsArgs),
+
+  /// List profiles, or show the effective project for one
+  #[command(alias = "profile")]
+  Profiles {
+    /// Profile to inspect; omit to list profiles
+    name: Option<String>,
+  },
+
+  /// List available tests after applying a profile and discovery
+  Tests {
+    /// Profile to use when listing tests
+    #[arg(long, short = 'p')]
+    profile: Option<String>,
+  },
+
   /// Run a subcommand as a specific profile
   As(AsArgs),
+
   /// Build the project's tests and run them
   Test(TestArgs),
 }
@@ -386,6 +447,7 @@ impl From<AsCommands> for Commands {
       AsCommands::Update(args) => Commands::Update(args),
       AsCommands::Build(args) => Commands::Build(args),
       AsCommands::Compile(args) => Commands::Compile(args),
+      AsCommands::Tests => Commands::Tests { profile: None },
       AsCommands::Test(args) => Commands::Test(args),
     }
   }
@@ -435,6 +497,7 @@ fn guess_build_system(dir: &Path) -> Option<BuildSystem> {
       return Some(system);
     }
   }
+
   None
 }
 
@@ -600,11 +663,13 @@ fn handle_add(args: &AddArgs, style: Style) -> Result<()> {
       let t = transport.name().to_string();
       let dir =
         git::clone_remote(Some(&ui), host_name, &args.path_or_url, &t, &name)?;
+
       let build = args
         .build
         .as_ref()
         .map(|b| b.name().to_string())
         .or_else(|| guess_build_system(&dir).map(|b| b.name().to_string()));
+
       (Some(dir), build, Some(t))
     }
   };
@@ -615,18 +680,22 @@ fn handle_add(args: &AddArgs, style: Style) -> Result<()> {
     if let Some(r) = &args.r#ref {
       git::checkout(&dir, r)?;
     }
+
     let commit = git::resolve_head(&dir)?;
     let r#ref = git::head_ref(&dir)?.or_else(|| args.r#ref.clone());
     let remote = Some(match &args.local_or_remote {
       LocalOrRemote::Codeberg => {
         proj_parse::Remote::Codeberg(args.path_or_url.clone())
       }
+
       LocalOrRemote::Github => {
         proj_parse::Remote::GitHub(args.path_or_url.clone())
       }
+
       LocalOrRemote::Bitbucket => {
         proj_parse::Remote::BitBucket(args.path_or_url.clone())
       }
+
       LocalOrRemote::Git => proj_parse::Remote::Git(args.path_or_url.clone()),
       LocalOrRemote::Local => unreachable!(),
     });
@@ -646,6 +715,7 @@ fn handle_add(args: &AddArgs, style: Style) -> Result<()> {
     Some(&StepStatus::Success),
     format!("Added dependency `{name}`"),
   )?;
+
   Ok(())
 }
 
@@ -699,6 +769,7 @@ fn handle_lock(style: Style) -> Result<()> {
     Some(&StepStatus::Success),
     format!("Locked dependencies {}", deps_list.join(", ")),
   )?;
+
   Ok(())
 }
 
@@ -734,6 +805,7 @@ fn handle_update(args: &UpdateArgs, style: Style) -> Result<()> {
       lock_remote(&ui, &mut lock, &name, dep, true)
     })?;
   }
+
   lock.save("conjure.lock")?;
   ui.println(Some(&StepStatus::Success), "lockfile updated")?;
   Ok(())
@@ -745,14 +817,9 @@ fn handle_build(args: &BuildArgs, style: Style) -> Result<()> {
     .profile
     .clone()
     .or_else(|| std::env::var("CONJURE_PROFILE").ok());
+
   if let Some(name) = profile.as_deref() {
-    miette::ensure!(
-      project
-        .profiles
-        .as_ref()
-        .is_some_and(|m| m.contains_key(name)),
-      "profile `{name}` not found"
-    );
+    resolve_profile(&project, name)?;
   }
 
   build::build(
@@ -771,15 +838,11 @@ fn handle_test(args: &TestArgs, style: Style) -> Result<()> {
     .profile
     .clone()
     .or_else(|| std::env::var("CONJURE_PROFILE").ok());
+
   if let Some(name) = profile.as_deref() {
-    miette::ensure!(
-      project
-        .profiles
-        .as_ref()
-        .is_some_and(|m| m.contains_key(name)),
-      "profile `{name}` not found"
-    );
+    resolve_profile(&project, name)?;
   }
+
   build::test(
     &project,
     &build::TestOpts {
@@ -805,14 +868,9 @@ fn handle_compile_commands(
     .profile
     .clone()
     .or_else(|| std::env::var("CONJURE_PROFILE").ok());
+
   if let Some(name) = profile.as_deref() {
-    miette::ensure!(
-      project
-        .profiles
-        .as_ref()
-        .is_some_and(|m| m.contains_key(name)),
-      "profile `{name}` not found"
-    );
+    resolve_profile(&project, name)?;
   }
 
   compile::compile_commands(&project, profile.as_deref(), !args.no_siblings)?;
@@ -820,7 +878,91 @@ fn handle_compile_commands(
     Some(&StepStatus::Success),
     "Generated compile_commands.json",
   )?;
+
   Ok(())
+}
+
+/// Levenshtein distance, used for small typo suggestions. Callers pass
+/// lowercase strings; candidate length is small, so the full table is fine.
+fn edit_distance(a: &str, b: &str) -> usize {
+  let b: Vec<char> = b.chars().collect();
+  let mut prev: Vec<usize> = (0..=b.len()).collect();
+  for (i, ca) in a.chars().enumerate() {
+    let mut cur = vec![i + 1];
+    for (j, cb) in b.iter().enumerate() {
+      let cost = usize::from(ca != *cb);
+      cur.push((prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost));
+    }
+
+    prev = cur;
+  }
+
+  prev[b.len()]
+}
+
+/// Closest candidate within a small edit distance, or `None` when no name is
+/// plausibly a typo of the input.
+fn closest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
+  let lower = input.to_lowercase();
+  candidates
+    .iter()
+    .map(|c| (edit_distance(&lower, &c.to_lowercase()), *c))
+    .filter(|(d, c)| *d <= (c.chars().count() / 3).max(1))
+    .min_by_key(|(d, _)| *d)
+    .map(|(_, c)| c)
+}
+
+/// Validate a profile name against the manifest, suggesting a close match and
+/// otherwise listing what is available.
+fn resolve_profile<'a>(
+  project: &'a Project,
+  name: &str,
+) -> Result<&'a proj_parse::Profile> {
+  let Some(profiles) = project.profiles.as_ref().filter(|p| !p.is_empty())
+  else {
+    return Err(miette::miette!("no profiles in conjure.kdl"));
+  };
+
+  if let Some(p) = profiles.get(name) {
+    return Ok(p);
+  }
+
+  let mut names: Vec<&str> = profiles.keys().map(String::as_str).collect();
+  names.sort_unstable();
+  Err(match closest(name, &names) {
+    Some(hit) => {
+      miette::miette!("profile `{name}` not found; did you mean `{hit}`?")
+    }
+
+    None => miette::miette!(
+      "profile `{name}` not found; available: {}",
+      names.join(", ")
+    ),
+  })
+}
+
+fn handle_profiles(name: Option<&str>) -> Result<()> {
+  let project = Project::from_file("conjure.kdl")?;
+  match name {
+    None => show::list_profiles(&project),
+    Some(name) => {
+      let profile = resolve_profile(&project, name)?;
+      show::profile_overview(&project, name, profile, Path::new(""))?;
+    }
+  }
+  Ok(())
+}
+
+fn handle_tests(profile: Option<&str>) -> Result<()> {
+  let project = Project::from_file("conjure.kdl")?;
+  let env_profile = env::var("CONJURE_PROFILE").ok();
+  let name = profile.or(env_profile.as_deref());
+  let resolved = match name {
+    Some(name) => Some((name, resolve_profile(&project, name)?)),
+    None => None,
+  };
+
+  show::list_tests(&project, resolved, Path::new(""))
 }
 
 /// Re-enter the CLI with `CONJURE_PROFILE` set, so the wrapped subcommand runs
@@ -828,16 +970,7 @@ fn handle_compile_commands(
 /// subcommand's `handle_*` will see it.
 fn handle_as(args: AsArgs, style: Style) -> Result<()> {
   let project = Project::from_file("conjure.kdl")?;
-  let profiles = project
-    .profiles
-    .as_ref()
-    .filter(|p| !p.is_empty())
-    .ok_or_else(|| miette::miette!("no profiles in conjure.kdl"))?;
-  miette::ensure!(
-    profiles.contains_key(&args.profile),
-    "profile `{}` not found",
-    args.profile
-  );
+  resolve_profile(&project, &args.profile)?;
 
   unsafe {
     std::env::set_var("CONJURE_PROFILE", &args.profile);
@@ -856,9 +989,12 @@ fn run_command(cmd: &Commands, style: Style) -> Result<()> {
     Commands::Update(args) => handle_update(args, style)?,
     Commands::Build(args) => handle_build(args, style)?,
     Commands::Compile(args) => handle_compile_commands(args, style)?,
+    Commands::Profiles { name } => handle_profiles(name.as_deref())?,
+    Commands::Tests { profile } => handle_tests(profile.as_deref())?,
     Commands::Test(args) => handle_test(args, style)?,
     Commands::As(_) => unreachable!(),
   }
+
   Ok(())
 }
 
@@ -867,6 +1003,7 @@ fn parse_cli() -> Cli {
   if !has_profiles() {
     cmd = cmd.mut_subcommand("as", |c| c.hide(true));
   }
+
   let matches = cmd.get_matches();
   Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
 }
