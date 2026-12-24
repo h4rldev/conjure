@@ -3114,7 +3114,7 @@ fn tests_lists_effective_tests_and_works_through_as() {
 
 #[test]
 fn compile_commands_include_pkg_config_and_profile_tests() {
-  if !have_cc() || !pkg_config_has("zlib") {
+  if !have_cc() {
     return;
   }
   let dir = tmp("ccjson_pkg_profile_tests");
@@ -3127,7 +3127,7 @@ fn compile_commands_include_pkg_config_and_profile_tests() {
   link dynamic
   compile {
     standard c11
-    pkg_config zlib
+    pkg_config hamtest
   }
   profiles {
     debug {
@@ -3145,22 +3145,30 @@ fn compile_commands_include_pkg_config_and_profile_tests() {
     "int main(void) { return 0; }\n",
   );
 
-  conjure(&dir, &["compile-commands", "-p", "debug"]);
+  // A fake package keeps the test independent of host include paths.
+  let pc = dir.join("pcfiles");
+  write(
+    &pc.join("hamtest.pc"),
+    "Name: hamtest\nDescription: test\nVersion: 1.0\nCflags: -DHAMTEST_PC=1\n",
+  );
+
+  let out = Command::new(CONJURE)
+    .current_dir(&dir)
+    .args(["compile-commands", "-p", "debug"])
+    .env("PKG_CONFIG_PATH", &pc)
+    .env("PKG_CONFIG_PATH_FOR_TARGET", &pc)
+    .output()
+    .unwrap();
+  assert!(
+    out.status.success(),
+    "compile-commands failed\n--- stdout ---\n{}\n--- stderr ---\n{}",
+    String::from_utf8_lossy(&out.stdout),
+    String::from_utf8_lossy(&out.stderr),
+  );
+
   let text = fs::read_to_string(dir.join("compile_commands.json")).unwrap();
   let entries: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
   assert_eq!(entries.len(), 2, "{text}");
-
-  let cflags = Command::new("pkg-config")
-    .args(["--cflags", "zlib"])
-    .output()
-    .unwrap();
-  assert!(cflags.status.success());
-  let cflags = String::from_utf8_lossy(&cflags.stdout);
-  let want: Vec<&str> = cflags.split_whitespace().collect();
-  assert!(
-    !want.is_empty(),
-    "pkg-config --cflags zlib produced nothing"
-  );
 
   let files: Vec<String> = entries
     .iter()
@@ -3175,8 +3183,9 @@ fn compile_commands_include_pkg_config_and_profile_tests() {
       .iter()
       .map(|a| a.as_str().unwrap())
       .collect();
-    for flag in &want {
-      assert!(args.contains(flag), "missing {flag} in {entry}");
-    }
+    assert!(
+      args.contains(&"-DHAMTEST_PC=1"),
+      "missing pkg-config cflag in {entry}"
+    );
   }
 }
