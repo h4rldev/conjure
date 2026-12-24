@@ -1,3 +1,15 @@
+# v0.6.4
+
+Highlights since 0.6.3.
+
+### clangd database matches the build
+
+`conjure compile-commands` now resolves `pkg_config` cflags into every
+`compile_commands.json` entry, so pkg-config include directories reach clangd
+for the project and for each test target. It also discovers tests added by a
+profile's `tests_src` before generating entries, so profile-only tests no
+longer appear at build time but vanish from the database.
+
 # v0.6.3
 
 Highlights since 0.6.2.

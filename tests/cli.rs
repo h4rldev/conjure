@@ -3111,3 +3111,72 @@ fn tests_lists_effective_tests_and_works_through_as() {
   let as_text = String::from_utf8_lossy(&as_out.stdout);
   assert_eq!(as_text, text);
 }
+
+#[test]
+fn compile_commands_include_pkg_config_and_profile_tests() {
+  if !have_cc() || !pkg_config_has("zlib") {
+    return;
+  }
+  let dir = tmp("ccjson_pkg_profile_tests");
+  write(
+    &dir.join("conjure.kdl"),
+    r#"project {
+  name core
+  language c
+  type library
+  link dynamic
+  compile {
+    standard c11
+    pkg_config zlib
+  }
+  profiles {
+    debug {
+      tests {
+        tests_src "src/tests"
+      }
+    }
+  }
+}
+"#,
+  );
+  write(&dir.join("src/core.c"), "int core(void) { return 42; }\n");
+  write(
+    &dir.join("src/tests/unit.c"),
+    "int main(void) { return 0; }\n",
+  );
+
+  conjure(&dir, &["compile-commands", "-p", "debug"]);
+  let text = fs::read_to_string(dir.join("compile_commands.json")).unwrap();
+  let entries: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+  assert_eq!(entries.len(), 2, "{text}");
+
+  let cflags = Command::new("pkg-config")
+    .args(["--cflags", "zlib"])
+    .output()
+    .unwrap();
+  assert!(cflags.status.success());
+  let cflags = String::from_utf8_lossy(&cflags.stdout);
+  let want: Vec<&str> = cflags.split_whitespace().collect();
+  assert!(
+    !want.is_empty(),
+    "pkg-config --cflags zlib produced nothing"
+  );
+
+  let files: Vec<String> = entries
+    .iter()
+    .map(|e| e["file"].as_str().unwrap().to_string())
+    .collect();
+  assert!(files.iter().any(|f| f.ends_with("core.c")), "{files:?}");
+  assert!(files.iter().any(|f| f.ends_with("unit.c")), "{files:?}");
+  for entry in &entries {
+    let args: Vec<&str> = entry["arguments"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|a| a.as_str().unwrap())
+      .collect();
+    for flag in &want {
+      assert!(args.contains(flag), "missing {flag} in {entry}");
+    }
+  }
+}

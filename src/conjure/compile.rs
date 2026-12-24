@@ -13,7 +13,7 @@
 
 use super::{
   build,
-  deps::dep_include_dirs,
+  deps::{dep_include_dirs, resolve_pkg_config},
   diag::{ReadDir, WritePath},
   proj_parse::{Flags, Language, Project, Tests},
   toolchain,
@@ -407,9 +407,14 @@ pub fn compile_commands(
   for (proj, dir) in targets {
     let resolved = profile.and_then(|name| proj.profile(name));
     let name = resolved.map_or("default", |(n, _)| n);
-    let effective = proj.with_profile(resolved.map(|(_, p)| p));
+    let mut effective = proj.with_profile(resolved.map(|(_, p)| p));
+    // A profile can add `tests_src` that the manifest-load discovery never
+    // saw, and pkg-config cflags belong in the clangd database like they
+    // belong in the build.
+    discover_tests(&mut effective, &dir)?;
+    let (pkg_cflags, _) = resolve_pkg_config(&effective, &dir, &root)?;
     entries.extend(
-      compile_entries(&dir, &root, &effective, name, None, vec![], false)?
+      compile_entries(&dir, &root, &effective, name, None, pkg_cflags, false)?
         .into_iter()
         .map(|(_, e)| e),
     );
@@ -427,6 +432,7 @@ pub fn compile_commands(
         let test_resolved = profile.and_then(|n| test_proj.profile(n));
         let test_out = test_resolved.map_or("default", |(n, _)| n);
         let test_eff = test_proj.with_profile(test_resolved.map(|(_, p)| p));
+        let (test_cflags, _) = resolve_pkg_config(&test_eff, &dir, &root)?;
 
         entries.extend(
           compile_entries(
@@ -435,7 +441,7 @@ pub fn compile_commands(
             &test_eff,
             test_out,
             Some(test_name),
-            vec![],
+            test_cflags,
             false,
           )?
           .into_iter()
