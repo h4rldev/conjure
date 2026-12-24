@@ -180,6 +180,14 @@ fn have_make() -> bool {
   Command::new("make").arg("--version").output().is_ok()
 }
 
+fn have_pkg_config() -> bool {
+  Command::new("pkg-config")
+    .arg("--version")
+    .output()
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
 fn pkg_config_has(pkg: &str) -> bool {
   Command::new("pkg-config")
     .args(["--exists", pkg])
@@ -3114,9 +3122,10 @@ fn tests_lists_effective_tests_and_works_through_as() {
 
 #[test]
 fn compile_commands_include_pkg_config_and_profile_tests() {
-  if !have_cc() {
+  if !have_cc() || !have_pkg_config() {
     return;
   }
+
   let dir = tmp("ccjson_pkg_profile_tests");
   write(
     &dir.join("conjure.kdl"),

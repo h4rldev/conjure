@@ -93,6 +93,7 @@ jobs:
         run: |
           # GNU make for the external-build-system integration test.
           choco install make -y --no-progress
+          choco install pkgconf -y --no-progress
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md-release
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           "VCPKGRS_TRIPLET=x64-windows-static-md-release" >> $env:GITHUB_ENV
