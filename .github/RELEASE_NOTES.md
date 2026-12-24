@@ -2,13 +2,24 @@
 
 Highlights since 0.6.3.
 
-### clangd database matches the build
+### clangd database includes pkg-config and profile tests
 
 `conjure compile-commands` now resolves `pkg_config` cflags into every
 `compile_commands.json` entry, so pkg-config include directories reach clangd
-for the project and for each test target. It also discovers tests added by a
-profile's `tests_src` before generating entries, so profile-only tests no
-longer appear at build time but vanish from the database.
+for the project and for each test target. Tests discovered from a profile's
+`tests_src` are also added to the database; previously they ran at build time
+but had no entry.
+
+### aarch64-darwin runs on macOS 26
+
+The test and release matrices now use `macos-26` runners for
+`aarch64-apple-darwin` instead of `macos-15`, which had become unreliable.
+The `x86_64-apple-darwin` leg stays on `macos-15-intel`.
+
+### CI fixes
+
+- Windows MSVC CI installs `pkgconf`, and the pkg-config integration test now
+  skips when `pkg-config` is unavailable.
 
 # v0.6.3
 
