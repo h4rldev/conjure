@@ -65,7 +65,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             openssl_dir: /usr/local/opt/openssl@3
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             openssl_dir: /opt/homebrew/opt/openssl@3
     runs-on: ${{ matrix.os }}
